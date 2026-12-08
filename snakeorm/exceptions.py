@@ -1,0 +1,41 @@
+class SnakeORMError(Exception):
+    """Base class for everything SnakeORM raises on purpose."""
+
+
+class QueryException(SnakeORMError):
+    """A statement failed. Carries the SQL and bindings so the message teaches."""
+
+    def __init__(this, message: str, sql: str = "", bindings: list | tuple = ()) -> None:
+        this.sql = sql
+        this.bindings = list(bindings)
+        detail = f"{message}\n  SQL: {sql}\n  Bindings: {this.bindings}" if sql else message
+        super().__init__(detail)
+
+
+class ModelNotFound(SnakeORMError):
+    """find() came back empty where findOrFail() was called. The HTTP layer turns this into a 404."""
+
+    def __init__(this, model: str, ids: list | None = None) -> None:
+        this.model = model
+        this.ids = list(ids or [])
+        shown = ", ".join(str(value) for value in this.ids)
+        super().__init__(f"No query results for model [{model}]" + (f" {shown}" if shown else ""))
+
+
+class MassAssignmentException(SnakeORMError):
+    def __init__(this, model: str, key: str) -> None:
+        super().__init__(
+            f"Add [{key}] to the fillable list on the {model} model to allow mass assignment, "
+            f"or set guarded = []."
+        )
+
+
+class RelationNotFound(SnakeORMError):
+    def __init__(this, model: str, relation: str) -> None:
+        super().__init__(f"Call to undefined relationship [{relation}] on model [{model}].")
+
+
+class ConnectionNotConfigured(SnakeORMError):
+    def __init__(this, name: str, known: list[str]) -> None:
+        hint = f" Known connections: {', '.join(known)}." if known else " No connections are configured yet."
+        super().__init__(f"Database connection [{name}] not configured.{hint}")

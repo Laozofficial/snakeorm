@@ -1,0 +1,92 @@
+"""Attribute casting: Laravel's `casts = {'published': 'bool', 'meta': 'json'}`."""
+
+from __future__ import annotations
+
+import datetime
+import decimal
+import json
+from typing import Any
+
+DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
+
+
+def castFromDatabase(value: Any, castType: str) -> Any:
+    if value is None:
+        return None
+    base, _, argument = castType.partition(":")
+    base = base.lower()
+    if base in ("int", "integer"):
+        return int(value)
+    if base in ("real", "float", "double"):
+        return float(value)
+    if base == "decimal":
+        places = int(argument or 2)
+        return round(decimal.Decimal(str(value)), places)
+    if base == "string":
+        return str(value)
+    if base in ("bool", "boolean"):
+        if isinstance(value, str):
+            return value.strip().lower() in ("1", "true", "yes", "on", "t")
+        return bool(value)
+    if base in ("json", "array", "dict", "list", "object", "collection"):
+        if isinstance(value, (dict, list)):
+            return value
+        try:
+            return json.loads(value)
+        except (TypeError, ValueError):
+            return value
+    if base in ("datetime", "immutable_datetime", "custom_datetime"):
+        return toDatetime(value)
+    if base in ("date", "immutable_date"):
+        parsed = toDatetime(value)
+        return parsed.date() if isinstance(parsed, datetime.datetime) else parsed
+    if base == "timestamp":
+        parsed = toDatetime(value)
+        return int(parsed.timestamp()) if isinstance(parsed, datetime.datetime) else value
+    return value
+
+
+def castToDatabase(value: Any, castType: str) -> Any:
+    if value is None:
+        return None
+    base = castType.partition(":")[0].lower()
+    if base in ("json", "array", "dict", "list", "object", "collection"):
+        return value if isinstance(value, str) else json.dumps(value, default=str)
+    if base in ("bool", "boolean"):
+        return 1 if value else 0
+    if base in ("datetime", "date", "immutable_datetime", "immutable_date", "custom_datetime", "timestamp"):
+        if isinstance(value, datetime.datetime):
+            return value.strftime(DATE_FORMAT)
+        if isinstance(value, datetime.date):
+            return value.isoformat()
+        if isinstance(value, (int, float)) and base == "timestamp":
+            return datetime.datetime.fromtimestamp(value).strftime(DATE_FORMAT)
+        return value
+    if base == "decimal":
+        return str(value)
+    return value
+
+
+def toDatetime(value: Any) -> Any:
+    if isinstance(value, datetime.datetime):
+        return value
+    if isinstance(value, datetime.date):
+        return datetime.datetime(value.year, value.month, value.day)
+    if isinstance(value, (int, float)):
+        return datetime.datetime.fromtimestamp(value)
+    if isinstance(value, str):
+        text = value.strip()
+        for layout in (DATE_FORMAT, "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%d"):
+            try:
+                return datetime.datetime.strptime(text[:26] if "." in text else text[:19] if len(text) > 19 and "T" not in text[19:] else text, layout)
+            except ValueError:
+                continue
+        try:
+            return datetime.datetime.fromisoformat(text)
+        except ValueError:
+            return value
+    return value
+
+
+def now() -> datetime.datetime:
+    return datetime.datetime.now().replace(microsecond=0)

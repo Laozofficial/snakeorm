@@ -1,0 +1,125 @@
+# SnakeORM
+
+Eloquent for Python. The database layer of [Piravel](https://github.com/Laozofficial/piravel),
+usable on its own.
+
+```python
+from snakeorm import Model, HasMany, BelongsTo, Scope
+
+class Post(Model):
+    fillable = ['title', 'body', 'published']
+    casts = {'published': 'bool'}
+
+    author   = BelongsTo('User')
+    comments = HasMany('Comment')
+    published = Scope(lambda query: query.where('published', True))
+
+posts = Post.published().with_('author').latest().take(10).get()
+post = Post.findOrFail(1)
+post.comments().create({'body': 'Nice one'})
+Post.where('views', '>', 100).orderBy('created_at', 'desc').paginate(15)
+```
+
+Models are declarations: no `def`, no `this`, until you want an accessor or a custom
+method. Relationships load lazily on attribute access and eagerly with `with_()`, which
+runs one extra query per relationship, not one per row.
+
+`post.comments` is the loaded collection. `post.comments()` is the relationship itself,
+for `create`, `attach`, `sync`, `where` and friends, and it forgets the cached value so the
+next `post.comments` is fresh. `post.relation('comments')` is the explicit spelling.
+
+## Migrations
+
+Declarative, the Piravel default:
+
+```python
+from snakeorm import Migration
+from snakeorm.schema import id, foreignId, string, text, boolean, timestamps, softDeletes
+
+class CreatePostsTable(Migration):
+    create = 'posts'
+    columns = {
+        'id':         id(),
+        'user_id':    foreignId().constrained().cascadeOnDelete(),
+        'title':      string(),
+        'body':       text().nullable(),
+        'published':  boolean().default(False),
+        'timestamps': timestamps(),
+        'deleted_at': softDeletes(),
+    }
+```
+
+Or exactly as Laravel writes them:
+
+```python
+from snakeorm import Migration, Schema
+
+class AddSlugToPosts(Migration):
+    def up(this):
+        with Schema.table('posts') as table:
+            table.string('slug', 100).nullable().after('title')
+
+    def down(this):
+        with Schema.table('posts') as table:
+            table.dropColumn('slug')
+```
+
+`Migrator('database/migrations').run()`, `.rollback()`, `.reset()`, `.fresh()`, `.status()`
+and `run(pretend=True)` do what `php artisan migrate` and friends do; Piravel wraps them as
+`migrate`, `migrate:rollback`, `migrate:fresh` and `migrate:status`.
+
+## Connections
+
+```python
+from snakeorm import DB
+
+DB.configure({
+    'default': 'sqlite',
+    'connections': {
+        'sqlite': {'driver': 'sqlite', 'database': 'database/database.sqlite'},
+        'mysql':  {'driver': 'mysql', 'host': '127.0.0.1', 'database': 'app', 'username': 'root', 'password': ''},
+        'pgsql':  {'driver': 'pgsql', 'host': '127.0.0.1', 'database': 'app', 'username': 'postgres', 'password': ''},
+    },
+})
+
+DB.table('users').where('active', True).get()
+DB.transaction(lambda: Post.create({...}))
+DB.enableQueryLog(); DB.getQueryLog()
+```
+
+SQLite uses the standard library; `pip install snakeorm[mysql]` adds PyMySQL and
+`snakeorm[pgsql]` adds psycopg. The query and schema grammars are SnakeORM's own, written
+against the DB-API drivers directly, so what you see in `toSql()` is exactly what runs.
+
+## What is inside
+
+- `DB`: connections from a Laravel-shaped config dict, raw queries, transactions, a query log
+- The query builder: `where`, `orWhere`, `whereIn`, `whereNull`, `whereBetween`, `whereHas`,
+  joins, `orderBy`, `latest`, `groupBy`, `having`, `limit`, `offset`, aggregates, `exists`,
+  `insert`, `insertGetId`, `update`, `delete`, `increment`, `paginate`, `toSql`
+- Grammars for SQLite, MySQL and PostgreSQL
+- `Model`: fillable and guarded, casts, timestamps, `find`, `findOrFail`, `create`, `save`,
+  `update`, `delete`, `fresh`, soft deletes, accessors, scopes, `toDict`, `toJson`
+- `Collection`: Laravel's collection methods over query results
+- Relationships: `HasOne`, `HasMany`, `BelongsTo`, `BelongsToMany`
+- Schema builder: `Schema.create`, `Schema.table`, `Blueprint` with Laravel's column types
+- Migrations: declarative create-migrations, `up`/`down` alter-migrations, a runner with
+  batches, rollback, status and fresh
+
+## Design
+
+SnakeORM follows the Piravel constitution:
+[docs/design.md](https://github.com/Laozofficial/piravel/blob/main/docs/design.md).
+camelCase API, `this` not `self`, Laravel's names everywhere. Reserved words get a trailing
+underscore: `with_()` (also `load()`), `exclude()` for `except()`.
+
+## Development
+
+```
+git clone https://github.com/Laozofficial/snakeorm
+cd snakeorm
+pip install -e ".[dev]"
+pytest
+```
+
+MIT licensed, like Laravel.

@@ -1,0 +1,48 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "snakeorm"
+version = "0.0.1"
+description = "Eloquent for Python: the SnakeORM active record, query builder, schema builder and migrations behind Piravel."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [{ name = "Piravel Contributors" }]
+keywords = ["orm", "eloquent", "laravel", "piravel", "active record", "query builder", "migrations"]
+classifiers = [
+  "Development Status :: 2 - Pre-Alpha",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Database",
+  "Topic :: Database :: Front-Ends",
+]
+dependencies = []
+
+[project.optional-dependencies]
+mysql = ["pymysql>=1.1"]
+pgsql = ["psycopg[binary]>=3.1"]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.urls]
+Homepage = "https://github.com/Laozofficial/snakeorm"
+Framework = "https://github.com/Laozofficial/piravel"
+
+[tool.hatch.build.targets.wheel]
+packages = ["snakeorm"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E741"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
