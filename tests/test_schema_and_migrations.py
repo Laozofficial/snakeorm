@@ -42,7 +42,7 @@ def test_migrator_runs_rolls_back_and_reports(tmp_path):
 
     pretend = migrator.run(pretend=True)
     assert len(pretend) == 3 and Schema.getTables() == ["migrations"]
-    assert any('create table "users"' in line for line in lines)
+    assert any(line.strip().startswith("create table") and "users" in line for line in lines)
 
     ran = migrator.run()
     assert ran == ["2024_01_01_000000_create_users_table", "2024_01_02_000000_create_posts_table", "2024_01_03_000000_add_slug_to_posts"]

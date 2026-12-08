@@ -25,9 +25,14 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
+# SQLite needs nothing: it ships with Python. Pick the server you use:
+#   pip install snakeorm[mysql]    pip install snakeorm[pgsql]    pip install snakeorm[all]
 mysql = ["pymysql>=1.1"]
+mariadb = ["pymysql>=1.1"]
 pgsql = ["psycopg[binary]>=3.1"]
-dev = ["pytest>=8", "ruff>=0.6"]
+postgres = ["psycopg[binary]>=3.1"]
+all = ["pymysql>=1.1", "psycopg[binary]>=3.1"]
+dev = ["pytest>=8", "ruff>=0.6", "pymysql>=1.1", "psycopg[binary]>=3.1"]
 
 [project.urls]
 Homepage = "https://github.com/Laozofficial/snakeorm"

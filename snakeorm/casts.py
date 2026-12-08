@@ -53,7 +53,8 @@ def castToDatabase(value: Any, castType: str) -> Any:
     if base in ("json", "array", "dict", "list", "object", "collection"):
         return value if isinstance(value, str) else json.dumps(value, default=str)
     if base in ("bool", "boolean"):
-        return 1 if value else 0
+        # stays a Python bool: each grammar's prepareBindings turns it into what its database wants
+        return bool(value)
     if base in ("datetime", "date", "immutable_datetime", "immutable_date", "custom_datetime", "timestamp"):
         if isinstance(value, datetime.datetime):
             return value.strftime(DATE_FORMAT)

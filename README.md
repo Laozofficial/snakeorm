@@ -87,8 +87,16 @@ DB.transaction(lambda: Post.create({...}))
 DB.enableQueryLog(); DB.getQueryLog()
 ```
 
-SQLite uses the standard library; `pip install snakeorm[mysql]` adds PyMySQL and
-`snakeorm[pgsql]` adds psycopg. The query and schema grammars are SnakeORM's own, written
+SQLite uses the standard library. For a server, install the extra that names it:
+
+```
+pip install snakeorm[mysql]      # also: snakeorm[mariadb]
+pip install snakeorm[pgsql]      # also: snakeorm[postgres]
+pip install snakeorm[all]
+```
+
+The test suite runs unchanged on all three; `tests/conftest.py` explains the
+`SNAKEORM_TEST_DRIVER` switch. The query and schema grammars are SnakeORM's own, written
 against the DB-API drivers directly, so what you see in `toSql()` is exactly what runs.
 
 ## What is inside

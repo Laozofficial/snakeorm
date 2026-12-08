@@ -77,7 +77,7 @@ class Connection:
                 import pymysql
                 import pymysql.cursors
             except ImportError as missing:
-                raise ImportError("MySQL needs the pymysql package: pip install snakeorm[mysql]") from missing
+                raise ImportError("MySQL needs the PyMySQL driver. Install it with: pip install snakeorm[mysql] (or pip install piravel[mysql] in a Piravel app)") from missing
             return pymysql.connect(
                 host=this.config.get("host", "127.0.0.1"),
                 port=int(this.config.get("port", 3306)),
@@ -92,7 +92,7 @@ class Connection:
             import psycopg
             from psycopg.rows import dict_row
         except ImportError as missing:
-            raise ImportError("PostgreSQL needs the psycopg package: pip install snakeorm[pgsql]") from missing
+            raise ImportError("PostgreSQL needs the psycopg driver. Install it with: pip install snakeorm[pgsql] (or pip install piravel[pgsql] in a Piravel app)") from missing
         return psycopg.connect(
             host=this.config.get("host", "127.0.0.1"),
             port=int(this.config.get("port", 5432)),
@@ -122,8 +122,9 @@ class Connection:
             this.queryLog.append({"query": sql, "bindings": prepared, "time": 0.0})
             return _PRETEND_RESULTS.get(operation.__name__, None)
         with this._lock:
+            raw = this.raw()  # a missing driver raises ImportError here, with the install hint, unwrapped
             try:
-                cursor = this.raw().cursor()
+                cursor = raw.cursor()
                 cursor.execute(statement, prepared)
                 result = operation(cursor)
             except QueryException:

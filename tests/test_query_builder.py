@@ -1,11 +1,16 @@
-from snakeorm import DB, QueryException
-from snakeorm.query.grammar import MySQLGrammar, PostgresGrammar
 import pytest
+
+from snakeorm import DB, QueryException, Schema
+from snakeorm.query.grammar import MySQLGrammar, PostgresGrammar
 
 
 @pytest.fixture
 def people():
-    DB.unprepared("create table people (id integer primary key autoincrement, name text, age integer, city text)")
+    with Schema.create("people") as table:
+        table.id()
+        table.string("name")
+        table.integer("age")
+        table.string("city").nullable()
     DB.table("people").insert([
         {"name": "Ada", "age": 36, "city": "London"},
         {"name": "Grace", "age": 85, "city": "New York"},
@@ -60,8 +65,8 @@ def test_query_exception_carries_sql(people):
     assert "nowhere" in caught.value.sql
 
 
-def test_to_sql_for_other_grammars():
-    query = DB.table("users").where("email", "a@b.c").whereNull("deleted_at").orderBy("id").limit(5)
+def test_to_sql_for_other_grammars(sqliteQuery):
+    query = sqliteQuery("users").where("email", "a@b.c").whereNull("deleted_at").orderBy("id").limit(5)
     assert query.toSql() == 'select * from "users" where "email" = ? and "deleted_at" is null order by "id" asc limit 5'
     mysql = MySQLGrammar().compileSelect(query)
     assert mysql.startswith("select * from `users` where `email` = %s")
