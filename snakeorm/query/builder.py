@@ -523,13 +523,13 @@ class Builder:
         return this.chunk(size, onChunk)
 
     def paginate(this, perPage: int = 15, columns: Iterable[str] = ("*",), pageName: str = "page", page: int | None = None) -> LengthAwarePaginator:
-        page = max(1, int(page or 1))
+        page = max(1, int(page or LengthAwarePaginator.resolveCurrentPage(pageName)))
         total = this.cloneWithout(["columns", "orders", "limitValue", "offsetValue"]).count()
         items = this.forPage(page, perPage).get(*columns) if total else Collection([])
         return LengthAwarePaginator(items, total, perPage, page, pageName)
 
     def simplePaginate(this, perPage: int = 15, columns: Iterable[str] = ("*",), pageName: str = "page", page: int | None = None) -> Paginator:
-        page = max(1, int(page or 1))
+        page = max(1, int(page or Paginator.resolveCurrentPage(pageName)))
         items = this.forPage(page, perPage + 1).get(*columns)
         return Paginator(items, perPage, page, pageName)
 
