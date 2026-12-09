@@ -2,7 +2,7 @@
 
 import datetime
 
-from snakeorm import Model, Schema, useDateClass
+from snakeorm import Model, Schema, useDateClass, useNow
 
 
 class Moment(datetime.datetime):
@@ -36,3 +36,18 @@ def test_datetime_attributes_use_the_registered_class():
     finally:
         useDateClass(None)
     assert type(Note.find(note.id).created_at) is datetime.datetime
+
+
+def test_timestamps_come_from_the_registered_clock():
+    with Schema.create("notes") as table:
+        table.id()
+        table.string("title")
+        table.dateTime("remind_at").nullable()
+        table.timestamps()
+    frozen = datetime.datetime(2030, 1, 2, 3, 4, 5, 678, tzinfo=datetime.timezone.utc)
+    try:
+        useNow(lambda: frozen)
+        note = Note.create({"title": "Later"})
+        assert Note.find(note.id).created_at == datetime.datetime(2030, 1, 2, 3, 4, 5)
+    finally:
+        useNow(None)

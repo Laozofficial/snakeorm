@@ -106,5 +106,17 @@ def toDatetime(value: Any) -> Any:
     return value
 
 
+_clock: Callable[[], datetime.datetime] | None = None
+
+
+def useNow(clock: Callable[[], datetime.datetime] | None) -> None:
+    """Where timestamps come from. A framework passes its own clock, so created_at follows the
+    app's timezone and frozen test time (Carbon::setTestNow). None goes back to the local clock."""
+    global _clock
+    _clock = clock
+
+
 def now() -> datetime.datetime:
-    return datetime.datetime.now().replace(microsecond=0)
+    current = _clock() if _clock is not None else datetime.datetime.now()
+    # Stored without a zone, the way Laravel writes `Y-m-d H:i:s`
+    return current.replace(microsecond=0, tzinfo=None)
