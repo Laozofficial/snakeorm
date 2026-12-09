@@ -130,7 +130,9 @@ class EloquentBuilder:
                 relationObject = this.modelClass._relationFor(name)
                 if relationObject is None:
                     raise RelationNotFound(this.modelClass.__name__, name)
-                subquery = relationObject.existenceQuery(this.modelClass).query
+                related = relationObject.existenceQuery(this.modelClass)
+                related._applyGlobalScopes()
+                subquery = related.query
                 subquery.columns = [Expression("count(*)")]
                 if constraint is not None:
                     constraint(subquery)
@@ -148,6 +150,7 @@ class EloquentBuilder:
         subquery = relationObject.existenceQuery(this.modelClass)
         if callback is not None:
             callback(subquery)
+        subquery._applyGlobalScopes()
         if operator == ">=" and count == 1:
             this.query.whereExists(subquery.query, boolean)
         elif operator == "<" and count == 1:

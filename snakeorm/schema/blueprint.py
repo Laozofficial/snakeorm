@@ -373,6 +373,10 @@ class Blueprint:
     def primaryKey(this, columns: str | list[str], indexName: str | None = None) -> None:
         this.indexes.append(IndexDefinition("primary", this._columnsList(columns), indexName, this.table))
 
+    def primary(this, columns: str | list[str], indexName: str | None = None) -> None:
+        """Laravel's name: table.primary(['category_id', 'post_id']) for a composite key."""
+        this.primaryKey(columns, indexName)
+
     def unique(this, columns: str | list[str], indexName: str | None = None) -> None:
         this.indexes.append(IndexDefinition("unique", this._columnsList(columns), indexName, this.table))
 

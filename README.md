@@ -28,6 +28,30 @@ runs one extra query per relationship, not one per row.
 for `create`, `attach`, `sync`, `where` and friends, and it forgets the cached value so the
 next `post.comments` is fresh. `post.relation('comments')` is the explicit spelling.
 
+Every kind Laravel has, declared the same way:
+
+```python
+class Country(Model):
+    posts = HasManyThrough('Post', 'User')            # countries -> users -> posts
+
+class User(Model):
+    profile    = HasOne('Profile')
+    latestPost = HasOne('Post').latestOfMany()        # newest of many, picked in SQL
+    avatar     = MorphOne('Image', 'imageable')
+
+class Post(Model):
+    comments = MorphMany('Comment', 'commentable')    # commentable_id + commentable_type
+    tags     = MorphToMany('Tag', 'taggable')         # pivot table taggables
+
+class Comment(Model):
+    commentable = MorphTo()                           # a Post, a Video, whatever the type says
+
+class Tag(Model):
+    posts = MorphedByMany('Post', 'taggable')
+
+Relation.morphMap({'post': 'Post', 'video': 'Video'})  # store short names in *_type columns
+```
+
 ## Migrations
 
 Declarative, the Piravel default:
@@ -109,7 +133,9 @@ against the DB-API drivers directly, so what you see in `toSql()` is exactly wha
 - `Model`: fillable and guarded, casts, timestamps, `find`, `findOrFail`, `create`, `save`,
   `update`, `delete`, `fresh`, soft deletes, accessors, scopes, `toDict`, `toJson`
 - `Collection`: Laravel's collection methods over query results
-- Relationships: `HasOne`, `HasMany`, `BelongsTo`, `BelongsToMany`
+- Relationships: `HasOne`, `HasMany`, `BelongsTo`, `BelongsToMany`, `HasOneThrough`,
+  `HasManyThrough`, `MorphOne`, `MorphMany`, `MorphTo`, `MorphToMany`, `MorphedByMany`,
+  `latestOfMany` / `oldestOfMany` / `ofMany`, and `Relation.morphMap()`
 - Schema builder: `Schema.create`, `Schema.table`, `Blueprint` with Laravel's column types
 - Migrations: declarative create-migrations, `up`/`down` alter-migrations, a runner with
   batches, rollback, status and fresh

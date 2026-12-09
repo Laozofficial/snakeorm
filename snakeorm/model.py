@@ -204,6 +204,15 @@ class Model(metaclass=ModelMeta):
         return column if "." in column else f"{cls.getTable()}.{column}"
 
     @classmethod
+    def getMorphClass(cls) -> str:
+        """The value stored in a `*_type` column for this model: its alias in
+        Relation.morphMap() when it has one, otherwise the class name."""
+        for alias, target in Relation.morphMap().items():
+            if target is cls or target == cls.__name__:
+                return alias
+        return cls.__name__
+
+    @classmethod
     def getConnection(cls) -> Connection:
         return DB.connection(cls.connection)
 

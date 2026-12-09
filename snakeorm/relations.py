@@ -5,6 +5,14 @@
         comments = HasMany('Comment')
         tags     = BelongsToMany('Tag').withTimestamps()
 
+    class User(Model):
+        latestPost   = HasOne('Post').latestOfMany()
+        postComments = HasManyThrough('Comment', 'Post')
+        image        = MorphOne('Image', 'imageable')
+
+    class Comment(Model):
+        commentable = MorphTo()
+
 Reading `post.comments` runs the query once and caches the Collection on the
 instance. Calling `post.comments()` returns the relationship itself, for
 `post.comments().where(...)` or `post.comments().create(...)`. Related models can
@@ -17,7 +25,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from snakeorm.casts import now
 from snakeorm.collection import Collection
-from snakeorm.support import snake
+from snakeorm.support import plural, snake
 
 if TYPE_CHECKING:
     from snakeorm.eloquent import EloquentBuilder
@@ -29,7 +37,7 @@ class RelationDeclaration:
 
     relationClass: type["Relation"]
 
-    def __init__(this, related: Any, **options: Any) -> None:
+    def __init__(this, related: Any = None, **options: Any) -> None:
         this.related = related
         this.options = options
         this.name: str | None = None
@@ -73,8 +81,29 @@ class RelationDeclaration:
         return this
 
 
+_morphMap: dict[str, Any] = {}
+
+
 class Relation:
     """Base: a query against the related model constrained by one parent."""
+
+    @staticmethod
+    def morphMap(mapping: dict[str, Any] | None = None, merge: bool = True) -> dict[str, Any]:
+        """Short names stored in `*_type` columns instead of class names, as in Laravel:
+        Relation.morphMap({'post': 'Post', 'video': Video})."""
+        if mapping is not None:
+            if not merge:
+                _morphMap.clear()
+            _morphMap.update(mapping)
+        return dict(_morphMap)
+
+    @staticmethod
+    def getMorphedModel(alias: str) -> type["Model"]:
+        """The model class a stored `*_type` value names."""
+        from snakeorm.model import Model
+
+        target = _morphMap.get(alias, alias)
+        return Model._resolveModelName(target) if isinstance(target, str) else target
 
     def __init__(this, declaration: RelationDeclaration, parent: "Model", parentClass: type["Model"]) -> None:
         this.declaration = declaration
@@ -224,6 +253,43 @@ class HasManyRelation(HasOneOrMany):
 
 
 class HasOneRelation(HasOneOrMany):
+    """One related row. Declared with latestOfMany()/oldestOfMany()/ofMany() it picks the
+    newest, oldest, largest or smallest of many rows, in SQL, for lazy and eager loads alike."""
+
+    def addConstraints(this) -> None:
+        super().addConstraints()
+        this._constrainOfMany()
+
+    def addEagerConstraints(this, models: Collection) -> None:
+        super().addEagerConstraints(models)
+        this._constrainOfMany()
+
+    def _constrainOfMany(this) -> None:
+        ofMany = this.declaration.options.get("ofMany")
+        if ofMany is None:
+            return
+        column, aggregate = ofMany
+        grammar = this.query.query.grammar
+        table = this.relatedClass.getTable()
+        sql = (f"{grammar.wrap(table + '.' + column)} = (select {aggregate}({grammar.wrap('of_many.' + column)}) "
+               f"from {grammar.wrapTable(table)} as {grammar.wrapValue('of_many')} "
+               f"where {grammar.wrap('of_many.' + this.foreignKey())} = {grammar.wrap(table + '.' + this.foreignKey())}"
+               f"{this._ofManyExtraSql(grammar)}{this._ofManySoftDeleteSql(grammar)})")
+        this.query.query.whereRaw(sql, this._ofManyExtraBindings())
+
+    def _ofManyExtraSql(this, grammar: Any) -> str:
+        return ""
+
+    def _ofManySoftDeleteSql(this, grammar: Any) -> str:
+        from snakeorm.model import SoftDeletes
+
+        if issubclass(this.relatedClass, SoftDeletes):
+            return f" and {grammar.wrap('of_many.' + this.relatedClass.DELETED_AT)} is null"
+        return ""
+
+    def _ofManyExtraBindings(this) -> list[Any]:
+        return []
+
     def getResults(this) -> Any:
         return this.query.first() or this._default()
 
@@ -409,14 +475,17 @@ class BelongsToManyRelation(Relation):
         rows = []
         stamp = now().strftime("%Y-%m-%d %H:%M:%S")
         for relatedId, extra in this._idsFrom(ids).items():
-            row = {this.foreignPivotKey(): this.parent.getAttribute(this.parentKey()), this.relatedPivotKey(): relatedId,
-                   **(attributes or {}), **extra}
+            row = {**this._morphPivotAttributes(), this.foreignPivotKey(): this.parent.getAttribute(this.parentKey()),
+                   this.relatedPivotKey(): relatedId, **(attributes or {}), **extra}
             if this.declaration.pivotTimestamps:
                 row.setdefault("created_at", stamp)
                 row.setdefault("updated_at", stamp)
             rows.append(row)
         if rows:
             this.relatedClass.getConnection().table(this.table()).insert(rows)
+
+    def _morphPivotAttributes(this) -> dict[str, Any]:
+        return {}
 
     def detach(this, ids: Any = None) -> int:
         query = this._pivotQuery()
@@ -471,7 +540,335 @@ class BelongsToManyRelation(Relation):
         return model
 
 
-class HasOne(RelationDeclaration):
+# Has-one-through and has-many-through ----------------------------------------
+
+
+class HasManyThroughRelation(Relation):
+    """Rows of a distant model reached through an intermediate one: a Country has many Posts
+    through its Users. Keys, all optional:
+
+        firstKey        the parent's key on the through table     (users.country_id)
+        secondKey       the through model's key on the related one (posts.user_id)
+        localKey        the parent's own key                        (countries.id)
+        secondLocalKey  the through model's own key                 (users.id)
+    """
+
+    THROUGH_KEY = "through_key"
+
+    def throughClass(this) -> type["Model"]:
+        from snakeorm.model import Model
+
+        through = this.declaration.options["through"]
+        return Model._resolveModelName(through) if isinstance(through, str) else through
+
+    def firstKey(this) -> str:
+        return this.declaration.options.get("firstKey") or f"{snake(this.parentClass.__name__)}_id"
+
+    def secondKey(this) -> str:
+        return this.declaration.options.get("secondKey") or f"{snake(this.throughClass().__name__)}_id"
+
+    def localKey(this) -> str:
+        return this.declaration.options.get("localKey") or this.parentClass.primaryKey
+
+    def secondLocalKey(this) -> str:
+        return this.declaration.options.get("secondLocalKey") or this.throughClass().primaryKey
+
+    def _qualifiedFirstKey(this) -> str:
+        return this.throughClass().qualifyColumn(this.firstKey())
+
+    def _joinThrough(this, query: "EloquentBuilder") -> None:
+        through = this.throughClass()
+        query.join(through.getTable(), through.qualifyColumn(this.secondLocalKey()), "=",
+                   this.relatedClass.qualifyColumn(this.secondKey()))
+        from snakeorm.model import SoftDeletes
+
+        if issubclass(through, SoftDeletes):
+            query.whereNull(through.qualifyColumn(through.DELETED_AT))
+
+    def addConstraints(this) -> None:
+        this._joinThrough(this.query)
+        this.query.query.columns = [f"{this.relatedClass.getTable()}.*", f"{this._qualifiedFirstKey()} as {this.THROUGH_KEY}"]
+        if this.parent is not None:
+            this.query.where(this._qualifiedFirstKey(), "=", this.parent.getAttribute(this.localKey()))
+
+    def addEagerConstraints(this, models: Collection) -> None:
+        this.query.whereIn(this._qualifiedFirstKey(), _keysOf(models, this.localKey()))
+
+    def existenceQuery(this, parentClass: type["Model"]) -> "EloquentBuilder":
+        query = this.relatedClass.query()
+        this._joinThrough(query)
+        query.whereColumn(this._qualifiedFirstKey(), "=", parentClass.qualifyColumn(this.localKey()))
+        return query
+
+    def _takeThroughKey(this, results: Collection) -> dict[int, Any]:
+        """Removes the helper column from each model, returning it by model identity."""
+        keys: dict[int, Any] = {}
+        for related in results:
+            keys[id(related)] = related.attributes.pop(this.THROUGH_KEY, None)
+            related.original.pop(this.THROUGH_KEY, None)
+        return keys
+
+    def get(this, *columns: Any) -> Collection:
+        results = this.query.get(*columns)
+        this._takeThroughKey(results)
+        return results
+
+    def first(this, *columns: Any) -> "Model | None":
+        found = this.query.first(*columns)
+        if found is not None:
+            this._takeThroughKey(Collection([found]))
+        return found
+
+    def getResults(this) -> Collection:
+        return this.get()
+
+    def eagerLoad(this, models: Collection, name: str, constraint: Callable | None, nested: dict) -> None:
+        this.addEagerConstraints(models)
+        if constraint is not None:
+            constraint(this.query)
+        if nested:
+            this.query.with_(nested)
+        results = this.query.get()
+        keys = this._takeThroughKey(results)
+        grouped: dict[Any, Collection] = {}
+        for related in results:
+            grouped.setdefault(keys[id(related)], Collection()).append(related)
+        this.matchGrouped(models, grouped, name)
+
+    def matchGrouped(this, models: Collection, grouped: dict[Any, Collection], name: str) -> None:
+        for model in models:
+            model.setRelation(name, grouped.get(model.getAttribute(this.localKey()), Collection()))
+
+    def defaultValue(this) -> Collection:
+        return Collection()
+
+
+class HasOneThroughRelation(HasManyThroughRelation):
+    """One distant row: a Mechanic has one car Owner through the Car."""
+
+    def getResults(this) -> Any:
+        return this.first()
+
+    def matchGrouped(this, models: Collection, grouped: dict[Any, Collection], name: str) -> None:
+        for model in models:
+            matches = grouped.get(model.getAttribute(this.localKey()))
+            model.setRelation(name, matches[0] if matches else None)
+
+    def defaultValue(this) -> Any:
+        return None
+
+
+# Polymorphic one-to-one and one-to-many --------------------------------------
+
+
+class MorphOneOrMany(HasOneOrMany):
+    """The parent side of a polymorphic relation: rows whose `{name}_id` and `{name}_type`
+    point at this model. Options: type, id (column names), localKey."""
+
+    def morphName(this) -> str:
+        return this.declaration.options["morphName"]
+
+    def foreignKey(this) -> str:
+        return this.declaration.options.get("id") or f"{this.morphName()}_id"
+
+    def morphType(this) -> str:
+        return this.declaration.options.get("type") or f"{this.morphName()}_type"
+
+    def morphClass(this) -> str:
+        return this.parentClass.getMorphClass()
+
+    def _constrainType(this, query: "EloquentBuilder") -> None:
+        query.where(this.relatedClass.qualifyColumn(this.morphType()), "=", this.morphClass())
+
+    def addConstraints(this) -> None:
+        super().addConstraints()
+        this._constrainType(this.query)
+
+    def addEagerConstraints(this, models: Collection) -> None:
+        super().addEagerConstraints(models)
+        this._constrainType(this.query)
+
+    def existenceQuery(this, parentClass: type["Model"]) -> "EloquentBuilder":
+        query = super().existenceQuery(parentClass)
+        this._constrainType(query)
+        return query
+
+    def _ofManyExtraSql(this, grammar: Any) -> str:
+        return f" and {grammar.wrap('of_many.' + this.morphType())} = ?"
+
+    def _ofManyExtraBindings(this) -> list[Any]:
+        return [this.morphClass()]
+
+    def make(this, attributes: dict | None = None) -> "Model":
+        instance = super().make(attributes)
+        instance.setAttribute(this.morphType(), this.morphClass())
+        return instance
+
+    def save(this, model: "Model") -> "Model":
+        model.setAttribute(this.morphType(), this.morphClass())
+        return super().save(model)
+
+
+class MorphManyRelation(MorphOneOrMany, HasManyRelation):
+    pass
+
+
+class MorphOneRelation(MorphOneOrMany, HasOneRelation):
+    pass
+
+
+class MorphToRelation(Relation):
+    """The child side of a polymorphic relation: the model named by `{name}_type` with the
+    key in `{name}_id`. Options: type, id (column names), ownerKey."""
+
+    def __init__(this, declaration: RelationDeclaration, parent: "Model", parentClass: type["Model"]) -> None:
+        this.declaration = declaration
+        this.parent = parent
+        this.parentClass = parentClass
+        this.relatedClass = None
+        this.query = None
+        if parent is not None and parent.getAttribute(this.morphType()):
+            this.relatedClass = Relation.getMorphedModel(parent.getAttribute(this.morphType()))
+            this.query = this.relatedClass.query()
+            this.query.where(this.relatedClass.qualifyColumn(this.ownerKey(this.relatedClass)), "=",
+                             parent.getAttribute(this.foreignKey()))
+
+    def morphName(this) -> str:
+        return this.declaration.options.get("morphName") or this.declaration.name
+
+    def foreignKey(this) -> str:
+        return this.declaration.options.get("id") or f"{this.morphName()}_id"
+
+    def morphType(this) -> str:
+        return this.declaration.options.get("type") or f"{this.morphName()}_type"
+
+    def ownerKey(this, relatedClass: type["Model"]) -> str:
+        return this.declaration.options.get("ownerKey") or relatedClass.primaryKey
+
+    def getResults(this) -> Any:
+        if this.query is None or this.parent.getAttribute(this.foreignKey()) is None:
+            return None
+        return this.query.first()
+
+    def eagerLoad(this, models: Collection, name: str, constraint: Callable | None, nested: dict) -> None:
+        keysByType: dict[str, list[Any]] = {}
+        for model in models:
+            typeValue, key = model.getAttribute(this.morphType()), model.getAttribute(this.foreignKey())
+            if typeValue and key is not None and key not in keysByType.setdefault(typeValue, []):
+                keysByType[typeValue].append(key)
+        found: dict[tuple[str, Any], "Model"] = {}
+        for typeValue, keys in keysByType.items():
+            relatedClass = Relation.getMorphedModel(typeValue)
+            query = relatedClass.query().whereIn(relatedClass.qualifyColumn(this.ownerKey(relatedClass)), keys)
+            if constraint is not None:
+                constraint(query)
+            if nested:
+                query.with_(nested)
+            for related in query.get():
+                found[(typeValue, related.getAttribute(this.ownerKey(relatedClass)))] = related
+        for model in models:
+            model.setRelation(name, found.get((model.getAttribute(this.morphType()), model.getAttribute(this.foreignKey()))))
+
+    def existenceQuery(this, parentClass: type["Model"]) -> "EloquentBuilder":
+        raise NotImplementedError(
+            f"{parentClass.__name__}.{this.declaration.name} is a MorphTo: its rows can point at any model, so "
+            f"has()/whereHas()/withCount() cannot build one query for it. Filter on the "
+            f"{this.morphType()} and {this.foreignKey()} columns instead.")
+
+    def associate(this, model: "Model") -> "Model":
+        this.parent.setAttribute(this.foreignKey(), model.getAttribute(this.ownerKey(type(model))))
+        this.parent.setAttribute(this.morphType(), type(model).getMorphClass())
+        this.parent.setRelation(this.declaration.name, model)
+        return this.parent
+
+    def dissociate(this) -> "Model":
+        this.parent.setAttribute(this.foreignKey(), None)
+        this.parent.setAttribute(this.morphType(), None)
+        this.parent.setRelation(this.declaration.name, None)
+        return this.parent
+
+    def __getattr__(this, name: str) -> Any:
+        if this.query is None:
+            raise AttributeError(f"{this.parentClass.__name__}.{this.declaration.name} points at nothing yet, so it has no {name}()")
+        return super().__getattr__(name)
+
+    def __repr__(this) -> str:
+        return f"<MorphToRelation {this.parentClass.__name__}.{this.declaration.name}>"
+
+
+# Polymorphic many-to-many ----------------------------------------------------
+
+
+class MorphToManyRelation(BelongsToManyRelation):
+    """Many-to-many through one pivot table shared by several parent models: posts and videos
+    both have tags through `taggables (tag_id, taggable_id, taggable_type)`. MorphedByMany is the
+    inverse, declared on the Tag."""
+
+    def morphName(this) -> str:
+        return this.declaration.options["morphName"]
+
+    def inverse(this) -> bool:
+        return bool(this.declaration.options.get("inverse"))
+
+    def table(this) -> str:
+        return this.declaration.options.get("table") or plural(this.morphName())
+
+    def morphType(this) -> str:
+        return f"{this.morphName()}_type"
+
+    def morphClass(this) -> str:
+        return (this.relatedClass if this.inverse() else this.parentClass).getMorphClass()
+
+    def foreignPivotKey(this) -> str:
+        if this.declaration.options.get("foreignPivotKey"):
+            return this.declaration.options["foreignPivotKey"]
+        return f"{snake(this.parentClass.__name__)}_id" if this.inverse() else f"{this.morphName()}_id"
+
+    def relatedPivotKey(this) -> str:
+        if this.declaration.options.get("relatedPivotKey"):
+            return this.declaration.options["relatedPivotKey"]
+        return f"{this.morphName()}_id" if this.inverse() else f"{snake(this.relatedClass.__name__)}_id"
+
+    def addConstraints(this) -> None:
+        super().addConstraints()
+        this.query.where(f"{this.table()}.{this.morphType()}", "=", this.morphClass())
+
+    def addEagerConstraints(this, models: Collection) -> None:
+        super().addEagerConstraints(models)
+        this.query.where(f"{this.table()}.{this.morphType()}", "=", this.morphClass())
+
+    def existenceQuery(this, parentClass: type["Model"]) -> "EloquentBuilder":
+        query = super().existenceQuery(parentClass)
+        query.where(f"{this.table()}.{this.morphType()}", "=", this.morphClass())
+        return query
+
+    def _pivotQuery(this):
+        return super()._pivotQuery().where(this.morphType(), this.morphClass())
+
+    def _morphPivotAttributes(this) -> dict[str, Any]:
+        return {this.morphType(): this.morphClass()}
+
+
+# Declarations ----------------------------------------------------------------
+
+
+class _OfMany:
+    """latestOfMany() and friends, for the one-of-many declarations."""
+
+    def latestOfMany(this, column: str = "id") -> "RelationDeclaration":
+        return this.ofMany(column, "max")
+
+    def oldestOfMany(this, column: str = "id") -> "RelationDeclaration":
+        return this.ofMany(column, "min")
+
+    def ofMany(this, column: str = "id", aggregate: str = "max") -> "RelationDeclaration":
+        if aggregate.lower() not in ("max", "min"):
+            raise ValueError("ofMany() takes the aggregate 'max' or 'min'.")
+        this.options["ofMany"] = (column, aggregate.lower())
+        return this
+
+
+class HasOne(_OfMany, RelationDeclaration):
     relationClass = HasOneRelation
 
 
@@ -485,3 +882,59 @@ class BelongsTo(RelationDeclaration):
 
 class BelongsToMany(RelationDeclaration):
     relationClass = BelongsToManyRelation
+
+
+class HasManyThrough(RelationDeclaration):
+    """HasManyThrough('Post', 'User'): the related model, then the one in between."""
+
+    relationClass = HasManyThroughRelation
+
+    def __init__(this, related: Any, through: Any, **options: Any) -> None:
+        super().__init__(related, through=through, **options)
+
+
+class HasOneThrough(HasManyThrough):
+    relationClass = HasOneThroughRelation
+
+
+class MorphOne(_OfMany, RelationDeclaration):
+    """MorphOne('Image', 'imageable'): the related model and the morph name of its columns."""
+
+    relationClass = MorphOneRelation
+
+    def __init__(this, related: Any, name: str, **options: Any) -> None:
+        super().__init__(related, morphName=name, **options)
+
+
+class MorphMany(RelationDeclaration):
+    """MorphMany('Comment', 'commentable')."""
+
+    relationClass = MorphManyRelation
+
+    def __init__(this, related: Any, name: str, **options: Any) -> None:
+        super().__init__(related, morphName=name, **options)
+
+
+class MorphTo(RelationDeclaration):
+    """MorphTo(): the morph name is the attribute's own name unless `name=` says otherwise."""
+
+    relationClass = MorphToRelation
+
+    def __init__(this, name: str | None = None, **options: Any) -> None:
+        super().__init__(None, morphName=name, **options)
+
+
+class MorphToMany(RelationDeclaration):
+    """MorphToMany('Tag', 'taggable'), on each model that can be tagged."""
+
+    relationClass = MorphToManyRelation
+
+    def __init__(this, related: Any, name: str, **options: Any) -> None:
+        super().__init__(related, morphName=name, **options)
+
+
+class MorphedByMany(MorphToMany):
+    """MorphedByMany('Post', 'taggable'), on the Tag: the inverse of MorphToMany."""
+
+    def __init__(this, related: Any, name: str, **options: Any) -> None:
+        super().__init__(related, name, inverse=True, **options)

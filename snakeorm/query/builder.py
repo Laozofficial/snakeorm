@@ -525,13 +525,19 @@ class Builder:
     def paginate(this, perPage: int = 15, columns: Iterable[str] = ("*",), pageName: str = "page", page: int | None = None) -> LengthAwarePaginator:
         page = max(1, int(page or LengthAwarePaginator.resolveCurrentPage(pageName)))
         total = this.cloneWithout(["columns", "orders", "limitValue", "offsetValue"]).count()
-        items = this.forPage(page, perPage).get(*columns) if total else Collection([])
+        items = this.forPage(page, perPage).get(*this._paginationColumns(columns)) if total else Collection([])
         return LengthAwarePaginator(items, total, perPage, page, pageName)
 
     def simplePaginate(this, perPage: int = 15, columns: Iterable[str] = ("*",), pageName: str = "page", page: int | None = None) -> Paginator:
         page = max(1, int(page or Paginator.resolveCurrentPage(pageName)))
-        items = this.forPage(page, perPage + 1).get(*columns)
+        items = this.forPage(page, perPage + 1).get(*this._paginationColumns(columns))
         return Paginator(items, perPage, page, pageName)
+
+    def _paginationColumns(this, columns: Iterable[str]) -> tuple:
+        """As in Laravel, paginate()'s columns apply only when the query selects nothing yet,
+        so a select() or withCount() before it is kept."""
+        columns = tuple(columns)
+        return () if this.columns or columns == ("*",) else columns
 
     # Writing -------------------------------------------------------------
 
@@ -621,6 +627,9 @@ class Builder:
         duplicate = this.clone()
         for name in properties:
             setattr(duplicate, name, [] if isinstance(getattr(duplicate, name), list) else None)
+            if name == "columns":
+                # values bound inside selected subqueries (withCount) leave with the columns
+                duplicate.bindings["select"] = []
         return duplicate
 
     def _copyFor(this, other: "Builder") -> "Builder":
