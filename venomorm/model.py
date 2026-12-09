@@ -334,7 +334,7 @@ class Model(metaclass=ModelMeta):
     def _castForDatabase(cls, values: dict[str, Any]) -> dict[str, Any]:
         prepared = {}
         for key, value in values.items():
-            castType = cls.casts.get(key)
+            castType = cls.getCasts().get(key)
             prepared[key] = castToDatabase(value, castType) if castType else _plainForDatabase(value, cls.dateFormat)
         return prepared
 
@@ -349,6 +349,9 @@ class Model(metaclass=ModelMeta):
         relations = object.__getattribute__(this, "relations")
         if name in relations:
             return relations[name]
+        if name in type(this).columnTypes():
+            # A column of the table that this instance has not loaded or set yet
+            return None
         raise AttributeError(f"{type(this).__name__} has no attribute or relationship named \"{name}\".")
 
     def __setattr__(this, name: str, value: Any) -> None:
@@ -416,7 +419,7 @@ class Model(metaclass=ModelMeta):
         return this.original.get(key, default)
 
     def _castAttribute(this, key: str, value: Any) -> Any:
-        castType = type(this).casts.get(key)
+        castType = type(this).getCasts().get(key)
         if castType:
             return castFromDatabase(value, castType)
         # SQLite hands timestamps back as text, MySQL and PostgreSQL as datetimes: both go through the cast
@@ -425,7 +428,7 @@ class Model(metaclass=ModelMeta):
         return value
 
     def _castForDatabaseValue(this, key: str, value: Any) -> Any:
-        castType = type(this).casts.get(key)
+        castType = type(this).getCasts().get(key)
         if castType:
             return castToDatabase(value, castType)
         return _plainForDatabase(value, this.dateFormat)
@@ -433,6 +436,13 @@ class Model(metaclass=ModelMeta):
     # Mass assignment -------------------------------------------------------
 
     def fill(this, attributes: dict[str, Any]) -> "Model":
+        if type(this).usesTableColumns():
+            # No fillable or guarded on the model: its table's columns decide, and anything else
+            # (_token, _method, a typo) is left out, as Laravel leaves out keys not in $fillable.
+            for key, value in attributes.items():
+                if this.isFillable(key):
+                    this.setAttribute(key, value)
+            return this
         totallyGuarded = this.isTotallyGuarded()
         for key, value in attributes.items():
             if this.isFillable(key):
@@ -447,6 +457,8 @@ class Model(metaclass=ModelMeta):
         return this
 
     def isFillable(this, key: str) -> bool:
+        if type(this).usesTableColumns():
+            return key in type(this).columns() and key not in type(this).protectedColumns()
         if key in this.fillable:
             return True
         if this.guarded == ["*"] and not this.fillable:
@@ -456,7 +468,66 @@ class Model(metaclass=ModelMeta):
         return key not in this.guarded
 
     def isTotallyGuarded(this) -> bool:
-        return not this.fillable and this.guarded == ["*"]
+        return not this.fillable and this.guarded == ["*"] and not type(this).usesTableColumns()
+
+    # Columns from the migration ---------------------------------------------
+
+    @classmethod
+    def columnTypes(cls) -> dict[str, str]:
+        """The table's columns and their types, read from the database the migrations built.
+        Read once and remembered until a migration changes a table."""
+        try:
+            connection = cls.getConnection()
+        except Exception:  # noqa: BLE001  (no database configured: no columns)
+            return {}
+        key = (id(connection), cls.getTable())
+        if key not in _columnCache:
+            try:
+                types = connection.getSchemaBuilder().getColumnTypes(cls.getTable())
+            except Exception:  # noqa: BLE001  (the table does not exist yet)
+                return {}
+            if not types:
+                return {}
+            _columnCache[key] = types
+        return _columnCache[key]
+
+    @classmethod
+    def columns(cls) -> list[str]:
+        """The table's column names: Post.columns() is ['id', 'title', 'body', ...]."""
+        return list(cls.columnTypes())
+
+    @classmethod
+    def declaresMassAssignment(cls) -> bool:
+        """True when the model, or a parent of it, sets fillable or guarded itself."""
+        return any("fillable" in vars(klass) or "guarded" in vars(klass)
+                   for klass in cls.__mro__ if klass is not Model and issubclass(klass, Model))
+
+    @classmethod
+    def usesTableColumns(cls) -> bool:
+        """With no fillable or guarded on the model, mass assignment follows the table's columns."""
+        return not cls.declaresMassAssignment() and bool(cls.columns())
+
+    @classmethod
+    def protectedColumns(cls) -> set[str]:
+        """Never mass assigned from the table: the primary key and the timestamps the model keeps."""
+        return {column for column in (cls.primaryKey, cls.CREATED_AT, cls.UPDATED_AT, cls.DELETED_AT) if column}
+
+    @classmethod
+    def getCasts(cls) -> dict[str, str]:
+        """The casts written on the model. A model that takes its columns from its table (no fillable
+        or guarded) also gets casts read from the column types: a boolean column reads as True or
+        False, a date column as a date, a datetime column as a datetime. Casts written here win."""
+        if cls.declaresMassAssignment():
+            return cls.casts
+        types = cls.columnTypes()
+        if not types:
+            return cls.casts
+        key = (cls, id(types))
+        if key not in _castCache:
+            inferred = {column: cast for column, columnType in types.items()
+                        if (cast := _castForColumnType(columnType))}
+            _castCache[key] = {**inferred, **cls.casts}
+        return _castCache[key]
 
     # Dirty tracking ----------------------------------------------------------
 
@@ -808,3 +879,25 @@ def _serialisable(value: Any) -> Any:
 
 # Make a model with no results raise the right thing when iterated by mistake
 ModelNotFound.__module__ = "venomorm"
+
+
+_columnCache: dict[tuple[int, str], dict[str, str]] = {}
+_castCache: dict[tuple[type, int], dict[str, str]] = {}
+
+
+def flushColumnCache() -> None:
+    """Forget the columns read so far; the schema builder calls this after every change."""
+    _columnCache.clear()
+    _castCache.clear()
+
+
+def _castForColumnType(columnType: str) -> str | None:
+    if columnType in ("boolean", "bool", "tinyint(1)"):
+        return "boolean"
+    if columnType in ("json", "jsonb"):
+        return "array"
+    if columnType == "date":
+        return "date"
+    if columnType.startswith(("datetime", "timestamp")):
+        return "datetime"
+    return None

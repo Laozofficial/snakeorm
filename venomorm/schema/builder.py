@@ -49,15 +49,18 @@ class SchemaBuilder:
         statements = this.grammar.compileCreate(blueprint) if blueprint.creating else this.grammar.compileAlter(blueprint)
         for sql in statements:
             this.connection.statement(sql)
+        _schemaChanged()
 
     def toSql(this, blueprint: Blueprint) -> list[str]:
         return this.grammar.compileCreate(blueprint) if blueprint.creating else this.grammar.compileAlter(blueprint)
 
     def drop(this, table: str) -> None:
         this.connection.statement(this.grammar.compileDrop(table))
+        _schemaChanged()
 
     def dropIfExists(this, table: str) -> None:
         this.connection.statement(this.grammar.compileDropIfExists(table))
+        _schemaChanged()
 
     def dropAllTables(this) -> None:
         tables = this.getTables()
@@ -103,6 +106,22 @@ class SchemaBuilder:
         rows = this.connection.select("select tablename as name from pg_catalog.pg_tables where schemaname = current_schema() order by tablename")
         return [row["name"] for row in rows]
 
+    def getColumnTypes(this, table: str) -> dict[str, str]:
+        """Each column's declared type, lower case: {'id': 'integer', 'published': 'tinyint(1)', ...}."""
+        driver = this.connection.driver
+        if driver == "sqlite":
+            rows = this.connection.select(f"pragma table_info({this.grammar.wrapTable(table)})")
+            return {row["name"]: str(row["type"] or "").lower() for row in rows}
+        if driver in ("mysql", "mariadb"):
+            rows = this.connection.select(
+                "select column_name as name, column_type as type from information_schema.columns "
+                "where table_schema = database() and table_name = %s order by ordinal_position", [table])
+            return {row["name"]: str(row["type"]).lower() for row in rows}
+        rows = this.connection.select(
+            "select column_name as name, data_type as type from information_schema.columns "
+            "where table_schema = current_schema() and table_name = %s order by ordinal_position", [table])
+        return {row["name"]: str(row["type"]).lower() for row in rows}
+
     def getColumnListing(this, table: str) -> list[str]:
         driver = this.connection.driver
         if driver == "sqlite":
@@ -133,6 +152,13 @@ class SchemaBuilder:
             this.connection.statement("set foreign_key_checks = 1")
         else:
             this.connection.statement("set constraints all immediate")
+
+
+def _schemaChanged() -> None:
+    """A table was created, changed or dropped: models read their columns again."""
+    from venomorm.model import flushColumnCache
+
+    flushColumnCache()
 
 
 class _SchemaFacade:
