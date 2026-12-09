@@ -70,7 +70,10 @@ def castToDatabase(value: Any, castType: str) -> Any:
     if base in ("json", "array", "dict", "list", "object", "collection"):
         return value if isinstance(value, str) else json.dumps(value, default=str)
     if base in ("bool", "boolean"):
-        # stays a Python bool: each grammar's prepareBindings turns it into what its database wants
+        # stays a Python bool: each grammar's prepareBindings turns it into what its database wants.
+        # Form input arrives as text, and bool("0") is True in Python, so strings read as PHP reads them.
+        if isinstance(value, str):
+            return value.strip().lower() in ("1", "true", "yes", "on", "t")
         return bool(value)
     if base in ("datetime", "date", "immutable_datetime", "immutable_date", "custom_datetime", "timestamp"):
         if isinstance(value, datetime.datetime):

@@ -1,4 +1,4 @@
-"""useDateClass: datetime attributes come back as the framework's own datetime subclass."""
+"""Framework hooks (useDateClass, useNow) and casts that read form input the way PHP does."""
 
 import datetime
 
@@ -51,3 +51,12 @@ def test_timestamps_come_from_the_registered_clock():
         assert Note.find(note.id).created_at == datetime.datetime(2030, 1, 2, 3, 4, 5)
     finally:
         useNow(None)
+
+
+def test_boolean_casts_read_form_strings_like_php():
+    from snakeorm.casts import castToDatabase
+
+    assert castToDatabase("0", "boolean") is False and castToDatabase("", "boolean") is False
+    assert castToDatabase("false", "bool") is False and castToDatabase("off", "bool") is False
+    assert castToDatabase("1", "boolean") is True and castToDatabase("on", "boolean") is True
+    assert castToDatabase(0, "boolean") is False and castToDatabase(True, "boolean") is True
