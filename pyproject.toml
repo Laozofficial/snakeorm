@@ -32,7 +32,25 @@ mariadb = ["pymysql>=1.1"]
 pgsql = ["psycopg[binary]>=3.1"]
 postgres = ["psycopg[binary]>=3.1"]
 all = ["pymysql>=1.1", "psycopg[binary]>=3.1"]
+# Faker for richer fake() data; without it a small built-in generator answers the same names
+faker = ["faker>=24"]
+# The Piravel bridge (snakeorm.piravel): installed with piravel, it is discovered on its own
+piravel = ["piravel>=0.0.1"]
 dev = ["pytest>=8", "ruff>=0.6", "pymysql>=1.1", "psycopg[binary]>=3.1"]
+
+# Piravel discovers this provider, as Laravel discovers a package's providers from composer.json
+[project.entry-points."piravel.providers"]
+snakeorm = "snakeorm.piravel:DatabaseServiceProvider"
+
+# The database commands Artisan gets from illuminate/database
+[project.entry-points."piravel.commands"]
+migrate = "snakeorm.piravel.commands:MigrateCommand"
+"migrate:rollback" = "snakeorm.piravel.commands:MigrateRollbackCommand"
+"migrate:reset" = "snakeorm.piravel.commands:MigrateResetCommand"
+"migrate:refresh" = "snakeorm.piravel.commands:MigrateRefreshCommand"
+"migrate:fresh" = "snakeorm.piravel.commands:MigrateFreshCommand"
+"migrate:status" = "snakeorm.piravel.commands:MigrateStatusCommand"
+"db:seed" = "snakeorm.piravel.commands:DbSeedCommand"
 
 [project.urls]
 Homepage = "https://github.com/Laozofficial/snakeorm"
