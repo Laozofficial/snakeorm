@@ -7,23 +7,69 @@ written against a Laravel API reads a Piravel one unchanged.
 from __future__ import annotations
 
 import math
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from urllib.parse import urlencode
 
 from snakeorm.collection import Collection
 
 
+_pageResolver: Callable[[str], Any] | None = None
+_pathResolver: Callable[[], str] | None = None
+_queryStringResolver: Callable[[], dict[str, Any]] | None = None
+
+
 class Paginator:
     """Simple pagination: knows whether there is a next page, not how many pages exist."""
 
-    def __init__(this, items: Collection, perPage: int, currentPage: int = 1, pageName: str = "page", path: str = "/") -> None:
+    def __init__(this, items: Collection, perPage: int, currentPage: int = 1, pageName: str = "page", path: str | None = None) -> None:
         this.perPage = int(perPage)
         this.currentPage = max(1, int(currentPage))
         this.pageName = pageName
-        this.path = path
+        this.path = path if path is not None else Paginator.resolveCurrentPath()
         this.query: dict[str, Any] = {}
         this.hasMorePages_ = len(items) > this.perPage
         this.items = Collection(list(items)[: this.perPage])
+
+    # Resolvers, as Laravel has them: a framework tells the paginator which page and path the request is on.
+
+    @staticmethod
+    def currentPageResolver(resolver: Callable[[str], Any] | None) -> None:
+        global _pageResolver
+        _pageResolver = resolver
+
+    @staticmethod
+    def currentPathResolver(resolver: Callable[[], str] | None) -> None:
+        global _pathResolver
+        _pathResolver = resolver
+
+    @staticmethod
+    def queryStringResolver(resolver: Callable[[], dict[str, Any]] | None) -> None:
+        global _queryStringResolver
+        _queryStringResolver = resolver
+
+    @staticmethod
+    def resolveCurrentPage(pageName: str = "page", default: int = 1) -> int:
+        if _pageResolver is None:
+            return default
+        value = _pageResolver(pageName)
+        try:
+            page = int(value)
+        except (TypeError, ValueError):
+            return default
+        return page if page >= 1 else default
+
+    @staticmethod
+    def resolveCurrentPath(default: str = "/") -> str:
+        return _pathResolver() if _pathResolver is not None else default
+
+    @staticmethod
+    def resolveQueryString() -> dict[str, Any]:
+        return dict(_queryStringResolver()) if _queryStringResolver is not None else {}
+
+    def withQueryString(this) -> "Paginator":
+        """Keep the request's other query parameters in every page link."""
+        this.query.update({key: value for key, value in Paginator.resolveQueryString().items() if key != this.pageName})
+        return this
 
     def __iter__(this) -> Iterator[Any]:
         return iter(this.items)
@@ -112,7 +158,7 @@ class Paginator:
 
 
 class LengthAwarePaginator(Paginator):
-    def __init__(this, items: Collection, total: int, perPage: int, currentPage: int = 1, pageName: str = "page", path: str = "/") -> None:
+    def __init__(this, items: Collection, total: int, perPage: int, currentPage: int = 1, pageName: str = "page", path: str | None = None) -> None:
         this.total_ = int(total)
         super().__init__(items, perPage, currentPage, pageName, path)
         this.items = Collection(list(items))
