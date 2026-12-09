@@ -57,13 +57,13 @@ def test_paginators_read_the_page_and_path_from_their_resolvers(people):
     Paginator.queryStringResolver(lambda: request)
     try:
         page = DB.table("people").orderBy("id").paginate(2)
-        assert page.currentPage == 2 and page.path == "/people" and page.items[0]["name"] == "Linus"
+        assert page.currentPage() == 2 and page.path == "/people" and page.items[0]["name"] == "Linus"
         assert page.withQueryString().url(1) == "/people?sort=age&page=1"
         simple = DB.table("people").orderBy("id").simplePaginate(2)
-        assert simple.currentPage == 2 and not simple.hasMorePages()
+        assert simple.currentPage() == 2 and not simple.hasMorePages()
         request["page"] = "nonsense"
-        assert DB.table("people").paginate(2).currentPage == 1
-        assert DB.table("people").paginate(2, page=1).currentPage == 1
+        assert DB.table("people").paginate(2).currentPage() == 1
+        assert DB.table("people").paginate(2, page=1).currentPage() == 1
     finally:
         Paginator.currentPageResolver(None)
         Paginator.currentPathResolver(None)

@@ -5,9 +5,26 @@ from __future__ import annotations
 import datetime
 import decimal
 import json
-from typing import Any
+from typing import Any, Callable
 
 DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
+
+# The class datetime casts and timestamps come back as. Laravel's Date::use(Carbon): a framework
+# can hand out its own datetime subclass, e.g. useDateClass(Carbon.instance).
+_dateFactory: Callable[[datetime.datetime], datetime.datetime] | None = None
+
+
+def useDateClass(factory: Callable[[datetime.datetime], datetime.datetime] | None) -> None:
+    """Make every datetime attribute an instance of your own class: useDateClass(Carbon.instance).
+    Pass None to go back to plain datetimes."""
+    global _dateFactory
+    _dateFactory = factory
+
+
+def _asDateClass(value: Any) -> Any:
+    if _dateFactory is not None and isinstance(value, datetime.datetime):
+        return _dateFactory(value)
+    return value
 
 
 def castFromDatabase(value: Any, castType: str) -> Any:
@@ -36,7 +53,7 @@ def castFromDatabase(value: Any, castType: str) -> Any:
         except (TypeError, ValueError):
             return value
     if base in ("datetime", "immutable_datetime", "custom_datetime"):
-        return toDatetime(value)
+        return _asDateClass(toDatetime(value))
     if base in ("date", "immutable_date"):
         parsed = toDatetime(value)
         return parsed.date() if isinstance(parsed, datetime.datetime) else parsed
