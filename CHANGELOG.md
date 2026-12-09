@@ -6,14 +6,28 @@ Every release of venomorm is listed here, newest first. The format follows
 (`0.x` now, `1.x` after 1.0) and each one is tagged, so any version can be installed,
 read and patched:
 
-    pip install "venom-orm==0.0.1"   # imported as venomorm
+    pip install "venom-orm==0.0.2"   # imported as venomorm
     git checkout v0.0.1
 
 ## [Unreleased]
+
+## [0.0.2] - 2026-12-09
+
+### Added
+
+- A model that sets neither `fillable` nor `guarded` takes its columns from its table, as the migration built it. Every column except the primary key and the timestamps can be mass assigned, and keys that are not columns (`_token`, `_method`, a typo) are left out.
+- Such a model also gets casts from its column types: boolean, date, datetime, timestamp and json columns come back typed. Casts written on the model win.
+- `Model.columns()` and `Model.columnTypes()` list the table's columns, read once and read again after any schema change.
+- `SchemaBuilder.getColumnTypes(table)`.
+
+### Changed
+
+- Reading a column the instance has not loaded returns `None` instead of raising.
 
 ## [0.0.1] - 2026-12-09
 
 The first release. The ORM.
 
-[Unreleased]: https://github.com/Laozofficial/venom-orm/compare/v0.0.1...0.x
+[Unreleased]: https://github.com/Laozofficial/venom-orm/compare/v0.0.2...0.x
+[0.0.2]: https://github.com/Laozofficial/venom-orm/compare/v0.0.1...v0.0.2
 [0.0.1]: https://github.com/Laozofficial/venom-orm/releases/tag/v0.0.1
