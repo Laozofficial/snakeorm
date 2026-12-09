@@ -1,4 +1,4 @@
-from snakeorm.factories import fake, forgetFakers
+from venomorm.factories import fake, forgetFakers
 
 
 def test_forget_fakers_gives_a_new_generator_with_fresh_unique_memory():

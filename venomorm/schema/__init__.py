@@ -1,8 +1,8 @@
 """Schema builder: Blueprint, Schema facade and column helpers for declarative migrations."""
 
-from snakeorm.schema.blueprint import Blueprint, ColumnDefinition, ForeignKeyDefinition
-from snakeorm.schema.builder import Schema, SchemaBuilder
-from snakeorm.schema.columns import (
+from venomorm.schema.blueprint import Blueprint, ColumnDefinition, ForeignKeyDefinition
+from venomorm.schema.builder import Schema, SchemaBuilder
+from venomorm.schema.columns import (
     bigInteger, boolean, char, date, dateTime, decimal, double, enum, float_, foreignId, id, integer, json, longText,
     mediumText, morphs, nullableMorphs, rememberToken, smallInteger, softDeletes, string, text, time, timestamp, timestamps, unsignedBigInteger,
     unsignedInteger, uuid,

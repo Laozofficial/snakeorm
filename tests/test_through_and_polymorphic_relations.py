@@ -3,7 +3,7 @@ Runs on every driver the suite is pointed at."""
 
 import pytest
 
-from snakeorm import (
+from venomorm import (
     BelongsTo, HasMany, HasManyThrough, HasOne, HasOneThrough, Model, MorphedByMany, MorphMany, MorphOne, MorphTo,
     MorphToMany, Relation, Schema, SoftDeletes,
 )
@@ -267,8 +267,8 @@ def test_morph_map_stores_the_alias(library):
 
 
 def test_declarative_migrations_take_morphs():
-    from snakeorm import Migration
-    from snakeorm.schema import id, morphs, nullableMorphs, string
+    from venomorm import Migration
+    from venomorm.schema import id, morphs, nullableMorphs, string
 
     class CreateReactionsTable(Migration):
         create = "reactions"

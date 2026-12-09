@@ -1,6 +1,6 @@
 """A migration. Two ways to write one, both first class.
 
-Declarative, the Piravel default:
+Declarative, the Venom default:
 
     class CreatePostsTable(Migration):
         create = 'posts'
@@ -31,7 +31,7 @@ from __future__ import annotations
 
 from typing import Any, ClassVar
 
-from snakeorm.schema.builder import Schema, SchemaBuilder
+from venomorm.schema.builder import Schema, SchemaBuilder
 
 
 class Migration:
@@ -73,7 +73,7 @@ class Migration:
         raise NotImplementedError(f"{type(this).__name__} has nothing to reverse: add a down() method.")
 
     def _declaredColumnNames(this) -> list[str]:
-        from snakeorm.schema.columns import DeclaredColumn
+        from venomorm.schema.columns import DeclaredColumn
 
         names: list[str] = []
         declared = this.columns or {}

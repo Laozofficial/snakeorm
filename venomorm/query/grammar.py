@@ -13,7 +13,7 @@ import json
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from snakeorm.query.builder import Builder
+    from venomorm.query.builder import Builder
 
 
 class Grammar:
@@ -34,7 +34,7 @@ class Grammar:
     # Quoting --------------------------------------------------------------
 
     def wrap(this, value: Any) -> str:
-        from snakeorm.connection import Expression
+        from venomorm.connection import Expression
 
         if isinstance(value, Expression):
             return str(value)
@@ -59,7 +59,7 @@ class Grammar:
         return quote + value.replace(quote, quote + quote) + quote
 
     def wrapTable(this, table: Any) -> str:
-        from snakeorm.connection import Expression
+        from venomorm.connection import Expression
 
         if isinstance(table, Expression):
             return str(table)
@@ -73,7 +73,7 @@ class Grammar:
         return ", ".join(this.wrap(column) for column in columns)
 
     def parameter(this, value: Any) -> str:
-        from snakeorm.connection import Expression
+        from venomorm.connection import Expression
 
         return str(value) if isinstance(value, Expression) else this.placeholder
 

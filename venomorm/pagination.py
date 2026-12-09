@@ -1,7 +1,7 @@
 """Paginators with Laravel's JSON shape.
 
 A LengthAwarePaginator serialises to the same keys Laravel's does, so a frontend
-written against a Laravel API reads a Piravel one unchanged.
+written against a Laravel API reads a Venom one unchanged.
 """
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ import math
 from typing import Any, Callable, Iterator
 from urllib.parse import urlencode
 
-from snakeorm.collection import Collection
+from venomorm.collection import Collection
 
 
 _pageResolver: Callable[[str], Any] | None = None
@@ -155,7 +155,7 @@ class Paginator:
         return this.toDict()
 
     def toResponse(this):
-        from starlette.responses import JSONResponse  # Piravel installs starlette; standalone users never hit this.
+        from starlette.responses import JSONResponse  # Venom installs starlette; standalone users never hit this.
 
         return JSONResponse(this.toDict())
 

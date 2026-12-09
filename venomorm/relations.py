@@ -23,13 +23,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Callable
 
-from snakeorm.casts import now
-from snakeorm.collection import Collection
-from snakeorm.support import plural, snake
+from venomorm.casts import now
+from venomorm.collection import Collection
+from venomorm.support import plural, snake
 
 if TYPE_CHECKING:
-    from snakeorm.eloquent import EloquentBuilder
-    from snakeorm.model import Model
+    from venomorm.eloquent import EloquentBuilder
+    from venomorm.model import Model
 
 
 class RelationDeclaration:
@@ -56,7 +56,7 @@ class RelationDeclaration:
         instance.setRelation(this.name, value)
 
     def resolveRelated(this) -> type["Model"]:
-        from snakeorm.model import Model
+        from venomorm.model import Model
 
         if isinstance(this.related, str):
             return Model._resolveModelName(this.related)
@@ -100,7 +100,7 @@ class Relation:
     @staticmethod
     def getMorphedModel(alias: str) -> type["Model"]:
         """The model class a stored `*_type` value names."""
-        from snakeorm.model import Model
+        from venomorm.model import Model
 
         target = _morphMap.get(alias, alias)
         return Model._resolveModelName(target) if isinstance(target, str) else target
@@ -281,7 +281,7 @@ class HasOneRelation(HasOneOrMany):
         return ""
 
     def _ofManySoftDeleteSql(this, grammar: Any) -> str:
-        from snakeorm.model import SoftDeletes
+        from venomorm.model import SoftDeletes
 
         if issubclass(this.relatedClass, SoftDeletes):
             return f" and {grammar.wrap('of_many.' + this.relatedClass.DELETED_AT)} is null"
@@ -556,7 +556,7 @@ class HasManyThroughRelation(Relation):
     THROUGH_KEY = "through_key"
 
     def throughClass(this) -> type["Model"]:
-        from snakeorm.model import Model
+        from venomorm.model import Model
 
         through = this.declaration.options["through"]
         return Model._resolveModelName(through) if isinstance(through, str) else through
@@ -580,7 +580,7 @@ class HasManyThroughRelation(Relation):
         through = this.throughClass()
         query.join(through.getTable(), through.qualifyColumn(this.secondLocalKey()), "=",
                    this.relatedClass.qualifyColumn(this.secondKey()))
-        from snakeorm.model import SoftDeletes
+        from venomorm.model import SoftDeletes
 
         if issubclass(through, SoftDeletes):
             query.whereNull(through.qualifyColumn(through.DELETED_AT))

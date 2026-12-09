@@ -1,24 +1,24 @@
-"""The database commands, with the same names and flags as Artisan. They come with SnakeORM, as
-Laravel's come with illuminate/database, and reach the console through the piravel.commands
-entry points in SnakeORM's pyproject.toml.
+"""The database commands, with the same names and flags as Artisan. They come with VenomORM, as
+Laravel's come with illuminate/database, and reach the console through the venom.commands
+entry points in VenomORM's pyproject.toml.
 
-    piravel migrate
-    piravel migrate --seed
-    piravel migrate:rollback --step=2
-    piravel migrate:fresh --seed
-    piravel migrate:status
-    piravel db:seed --class=UserSeeder
+    venom migrate
+    venom migrate --seed
+    venom migrate:rollback --step=2
+    venom migrate:fresh --seed
+    venom migrate:status
+    venom db:seed --class=UserSeeder
 """
 
 from __future__ import annotations
 
 import importlib
 
-from piravel.console import Command
-from piravel.support.project import bootApplication
+from venom.console import Command
+from venom.support.project import bootApplication
 
-from snakeorm.migrations import Migrator
-from snakeorm.seeding import Seeder
+from venomorm.migrations import Migrator
+from venomorm.seeding import Seeder
 
 
 def runSeeder(command: Command, className: str | None = None) -> None:
@@ -30,7 +30,7 @@ def runSeeder(command: Command, className: str | None = None) -> None:
         module = importlib.import_module(moduleName)
     except ModuleNotFoundError as missing:
         command.fail(f"No seeder named {shortName} was found. Expected database/seeders/{shortName}.py "
-                     f"to define class {shortName}(Seeder). Create one with: piravel make:seeder {shortName}")
+                     f"to define class {shortName}(Seeder). Create one with: venom make:seeder {shortName}")
         raise missing
     seederClass = getattr(module, shortName, None)
     if seederClass is None or not (isinstance(seederClass, type) and issubclass(seederClass, Seeder)):

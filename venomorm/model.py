@@ -23,13 +23,13 @@ import datetime
 import json
 from typing import Any, Callable, ClassVar, Iterable
 
-from snakeorm.casts import castFromDatabase, castToDatabase, now
-from snakeorm.collection import Collection
-from snakeorm.connection import DB, Connection
-from snakeorm.eloquent import EloquentBuilder
-from snakeorm.exceptions import MassAssignmentException, ModelNotFound
-from snakeorm.relations import Relation, RelationDeclaration
-from snakeorm.support import plural, snake
+from venomorm.casts import castFromDatabase, castToDatabase, now
+from venomorm.collection import Collection
+from venomorm.connection import DB, Connection
+from venomorm.eloquent import EloquentBuilder
+from venomorm.exceptions import MassAssignmentException, ModelNotFound
+from venomorm.relations import Relation, RelationDeclaration
+from venomorm.support import plural, snake
 
 EVENTS = ("retrieved", "creating", "created", "updating", "updated", "saving", "saved", "deleting", "deleted",
           "restoring", "restored", "forceDeleting", "forceDeleted")
@@ -667,7 +667,7 @@ class Model(metaclass=ModelMeta):
         """The relationship object itself: post.relation('comments').create({...})."""
         declaration = type(this)._relationDeclarations.get(name)
         if declaration is None:
-            from snakeorm.exceptions import RelationNotFound
+            from venomorm.exceptions import RelationNotFound
 
             raise RelationNotFound(type(this).__name__, name)
         return declaration.bind(this)
@@ -807,4 +807,4 @@ def _serialisable(value: Any) -> Any:
 
 
 # Make a model with no results raise the right thing when iterated by mistake
-ModelNotFound.__module__ = "snakeorm"
+ModelNotFound.__module__ = "venomorm"

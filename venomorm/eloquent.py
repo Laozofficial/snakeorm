@@ -11,13 +11,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 
-from snakeorm.collection import Collection
-from snakeorm.exceptions import ModelNotFound, RelationNotFound
-from snakeorm.pagination import LengthAwarePaginator, Paginator
-from snakeorm.query.builder import Builder
+from venomorm.collection import Collection
+from venomorm.exceptions import ModelNotFound, RelationNotFound
+from venomorm.pagination import LengthAwarePaginator, Paginator
+from venomorm.query.builder import Builder
 
 if TYPE_CHECKING:
-    from snakeorm.model import Model
+    from venomorm.model import Model
 
 PASS_THROUGH = {
     "toSql", "toRawSql", "getBindings", "dump", "exists", "doesntExist", "count", "sum", "avg", "average", "max", "min",
@@ -115,7 +115,7 @@ class EloquentBuilder:
         this.eagerLoad[name] = constraint
 
     def withCount(this, *relations: Any) -> "EloquentBuilder":
-        from snakeorm.connection import Expression
+        from venomorm.connection import Expression
 
         if not this.query.columns:
             this.query.columns = [this.modelClass.getTable() + ".*"]
@@ -156,7 +156,7 @@ class EloquentBuilder:
         elif operator == "<" and count == 1:
             this.query.whereNotExists(subquery.query, boolean)
         else:
-            from snakeorm.connection import Expression
+            from venomorm.connection import Expression
 
             counting = subquery.query
             counting.columns = [Expression("count(*)")]
@@ -350,7 +350,7 @@ class EloquentBuilder:
     def update(this, values: dict[str, Any]) -> int:
         this._applyGlobalScopes()
         if this.modelClass.timestamps and this.modelClass.UPDATED_AT and this.modelClass.UPDATED_AT not in values:
-            from snakeorm.casts import now
+            from venomorm.casts import now
 
             values = {**values, this.modelClass.UPDATED_AT: now().strftime("%Y-%m-%d %H:%M:%S")}
         return this.query.update(this.modelClass._castForDatabase(values))
@@ -358,7 +358,7 @@ class EloquentBuilder:
     def delete(this) -> int:
         this._applyGlobalScopes()
         if this.modelClass.usesSoftDeletes():
-            from snakeorm.casts import now
+            from venomorm.casts import now
 
             return this.query.update({this.modelClass.DELETED_AT: now().strftime("%Y-%m-%d %H:%M:%S")})
         return this.query.delete()

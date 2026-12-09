@@ -1,6 +1,6 @@
 import pytest
 
-from snakeorm import DB, MassAssignmentException, ModelNotFound
+from venomorm import DB, MassAssignmentException, ModelNotFound
 
 
 def seed(blog):
