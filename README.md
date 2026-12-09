@@ -89,8 +89,8 @@ class AddSlugToPosts(Migration):
 ```
 
 `Migrator('database/migrations').run()`, `.rollback()`, `.reset()`, `.fresh()`, `.status()`
-and `run(pretend=True)` do what `php artisan migrate` and friends do; Piravel wraps them as
-`migrate`, `migrate:rollback`, `migrate:fresh` and `migrate:status`.
+and `run(pretend=True)` do what `php artisan migrate` and friends do; inside a Piravel app they are the
+`migrate`, `migrate:rollback`, `migrate:fresh` and `migrate:status` commands.
 
 ## Connections
 
@@ -139,6 +139,27 @@ against the DB-API drivers directly, so what you see in `toSql()` is exactly wha
 - Schema builder: `Schema.create`, `Schema.table`, `Blueprint` with Laravel's column types
 - Migrations: declarative create-migrations, `up`/`down` alter-migrations, a runner with
   batches, rollback, status and fresh
+- Seeders and factories: `Seeder` with `call()`, `Factory` with states, sequences,
+  relationships (`has`, `for_`) and `fake()` (Faker when installed, a built-in generator otherwise)
+
+## Inside a Piravel app
+
+SnakeORM is Piravel's default ORM, not a part of it: the framework never imports it, and an app
+can use another ORM instead. Installed next to Piravel, `snakeorm.piravel.DatabaseServiceProvider`
+is discovered through the `piravel.providers` entry point, the way Laravel discovers a package's
+providers, and it:
+
+- configures `DB` from `config/database.py`, with SQLite paths relative to the project
+- makes model dates Carbon in the app timezone, with timestamps from `Carbon.now()`
+- gives Piravel's cache, sessions, queue, notifications and `exists`/`unique` rules their connection
+- turns `ModelNotFound` into a 404, and fires every model event on Piravel's `Event` dispatcher
+- reads the page and URL for paginators from the current request
+- runs `RefreshDatabase` (migrate fresh, then `DatabaseSeeder` when `seed = True`)
+- adds `migrate`, `migrate:rollback`, `migrate:reset`, `migrate:refresh`, `migrate:fresh`,
+  `migrate:status` and `db:seed` to the `piravel` command, and `DB`, `Schema` and the models to
+  `piravel tinker`
+
+An app that wants another ORM adds `dontDiscover = ['snakeorm']` to `bootstrap/providers.py`.
 
 ## Design
 
