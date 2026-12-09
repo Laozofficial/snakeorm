@@ -410,7 +410,8 @@ class Model(metaclass=ModelMeta):
         castType = type(this).casts.get(key)
         if castType:
             return castFromDatabase(value, castType)
-        if key in (this.CREATED_AT, this.UPDATED_AT, this.DELETED_AT) and isinstance(value, str):
+        # SQLite hands timestamps back as text, MySQL and PostgreSQL as datetimes: both go through the cast
+        if key in (this.CREATED_AT, this.UPDATED_AT, this.DELETED_AT) and isinstance(value, (str, datetime.datetime)):
             return castFromDatabase(value, "datetime")
         return value
 

@@ -23,7 +23,7 @@ class Paginator:
 
     def __init__(this, items: Collection, perPage: int, currentPage: int = 1, pageName: str = "page", path: str | None = None) -> None:
         this.perPage = int(perPage)
-        this.currentPage = max(1, int(currentPage))
+        this.currentPage_ = max(1, int(currentPage))
         this.pageName = pageName
         this.path = path if path is not None else Paginator.resolveCurrentPath()
         this.query: dict[str, Any] = {}
@@ -93,13 +93,16 @@ class Paginator:
         return this.hasMorePages_
 
     def hasPages(this) -> bool:
-        return this.currentPage != 1 or this.hasMorePages()
+        return this.currentPage_ != 1 or this.hasMorePages()
+
+    def currentPage(this) -> int:
+        return this.currentPage_
 
     def onFirstPage(this) -> bool:
-        return this.currentPage <= 1
+        return this.currentPage_ <= 1
 
     def firstItem(this) -> int | None:
-        return None if not this.items else (this.currentPage - 1) * this.perPage + 1
+        return None if not this.items else (this.currentPage_ - 1) * this.perPage + 1
 
     def lastItem(this) -> int | None:
         first = this.firstItem()
@@ -123,10 +126,10 @@ class Paginator:
         return f"{this.path}?{urlencode(params)}"
 
     def previousPageUrl(this) -> str | None:
-        return this.url(this.currentPage - 1) if this.currentPage > 1 else None
+        return this.url(this.currentPage_ - 1) if this.currentPage_ > 1 else None
 
     def nextPageUrl(this) -> str | None:
-        return this.url(this.currentPage + 1) if this.hasMorePages() else None
+        return this.url(this.currentPage_ + 1) if this.hasMorePages() else None
 
     def getCollection(this) -> Collection:
         return this.items
@@ -137,7 +140,7 @@ class Paginator:
 
     def toDict(this) -> dict[str, Any]:
         return {
-            "current_page": this.currentPage,
+            "current_page": this.currentPage_,
             "data": this.items.toDict(),
             "first_page_url": this.url(1),
             "from": this.firstItem(),
@@ -163,7 +166,7 @@ class LengthAwarePaginator(Paginator):
         super().__init__(items, perPage, currentPage, pageName, path)
         this.items = Collection(list(items))
         this.lastPage_ = max(1, math.ceil(this.total_ / this.perPage)) if this.perPage else 1
-        this.hasMorePages_ = this.currentPage < this.lastPage_
+        this.hasMorePages_ = this.currentPage_ < this.lastPage_
 
     def total(this) -> int:
         return this.total_
@@ -180,24 +183,24 @@ class LengthAwarePaginator(Paginator):
     def links(this, onEachSide: int = 3) -> list[dict[str, Any]]:
         """Laravel's links array: previous, a window of pages, next."""
         pages = []
-        window = range(max(1, this.currentPage - onEachSide), min(this.lastPage_, this.currentPage + onEachSide) + 1)
+        window = range(max(1, this.currentPage_ - onEachSide), min(this.lastPage_, this.currentPage_ + onEachSide) + 1)
         pages.append({"url": this.previousPageUrl(), "label": "&laquo; Previous", "active": False})
         if window.start > 1:
-            pages.append({"url": this.url(1), "label": "1", "active": this.currentPage == 1})
+            pages.append({"url": this.url(1), "label": "1", "active": this.currentPage_ == 1})
             if window.start > 2:
                 pages.append({"url": None, "label": "...", "active": False})
         for page in window:
-            pages.append({"url": this.url(page), "label": str(page), "active": page == this.currentPage})
+            pages.append({"url": this.url(page), "label": str(page), "active": page == this.currentPage_})
         if window.stop <= this.lastPage_:
             if window.stop < this.lastPage_:
                 pages.append({"url": None, "label": "...", "active": False})
-            pages.append({"url": this.url(this.lastPage_), "label": str(this.lastPage_), "active": this.currentPage == this.lastPage_})
+            pages.append({"url": this.url(this.lastPage_), "label": str(this.lastPage_), "active": this.currentPage_ == this.lastPage_})
         pages.append({"url": this.nextPageUrl(), "label": "Next &raquo;", "active": False})
         return pages
 
     def toDict(this) -> dict[str, Any]:
         return {
-            "current_page": this.currentPage,
+            "current_page": this.currentPage_,
             "data": this.items.toDict(),
             "first_page_url": this.url(1),
             "from": this.firstItem(),

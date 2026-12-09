@@ -5,9 +5,26 @@ from __future__ import annotations
 import datetime
 import decimal
 import json
-from typing import Any
+from typing import Any, Callable
 
 DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
+
+# The class datetime casts and timestamps come back as. Laravel's Date::use(Carbon): a framework
+# can hand out its own datetime subclass, e.g. useDateClass(Carbon.instance).
+_dateFactory: Callable[[datetime.datetime], datetime.datetime] | None = None
+
+
+def useDateClass(factory: Callable[[datetime.datetime], datetime.datetime] | None) -> None:
+    """Make every datetime attribute an instance of your own class: useDateClass(Carbon.instance).
+    Pass None to go back to plain datetimes."""
+    global _dateFactory
+    _dateFactory = factory
+
+
+def _asDateClass(value: Any) -> Any:
+    if _dateFactory is not None and isinstance(value, datetime.datetime):
+        return _dateFactory(value)
+    return value
 
 
 def castFromDatabase(value: Any, castType: str) -> Any:
@@ -36,7 +53,7 @@ def castFromDatabase(value: Any, castType: str) -> Any:
         except (TypeError, ValueError):
             return value
     if base in ("datetime", "immutable_datetime", "custom_datetime"):
-        return toDatetime(value)
+        return _asDateClass(toDatetime(value))
     if base in ("date", "immutable_date"):
         parsed = toDatetime(value)
         return parsed.date() if isinstance(parsed, datetime.datetime) else parsed
@@ -53,7 +70,10 @@ def castToDatabase(value: Any, castType: str) -> Any:
     if base in ("json", "array", "dict", "list", "object", "collection"):
         return value if isinstance(value, str) else json.dumps(value, default=str)
     if base in ("bool", "boolean"):
-        # stays a Python bool: each grammar's prepareBindings turns it into what its database wants
+        # stays a Python bool: each grammar's prepareBindings turns it into what its database wants.
+        # Form input arrives as text, and bool("0") is True in Python, so strings read as PHP reads them.
+        if isinstance(value, str):
+            return value.strip().lower() in ("1", "true", "yes", "on", "t")
         return bool(value)
     if base in ("datetime", "date", "immutable_datetime", "immutable_date", "custom_datetime", "timestamp"):
         if isinstance(value, datetime.datetime):
@@ -89,5 +109,17 @@ def toDatetime(value: Any) -> Any:
     return value
 
 
+_clock: Callable[[], datetime.datetime] | None = None
+
+
+def useNow(clock: Callable[[], datetime.datetime] | None) -> None:
+    """Where timestamps come from. A framework passes its own clock, so created_at follows the
+    app's timezone and frozen test time (Carbon::setTestNow). None goes back to the local clock."""
+    global _clock
+    _clock = clock
+
+
 def now() -> datetime.datetime:
-    return datetime.datetime.now().replace(microsecond=0)
+    current = _clock() if _clock is not None else datetime.datetime.now()
+    # Stored without a zone, the way Laravel writes `Y-m-d H:i:s`
+    return current.replace(microsecond=0, tzinfo=None)
