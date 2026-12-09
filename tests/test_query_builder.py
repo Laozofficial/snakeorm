@@ -1,7 +1,7 @@
 import pytest
 
-from snakeorm import DB, QueryException, Schema
-from snakeorm.query.grammar import MySQLGrammar, PostgresGrammar
+from venomorm import DB, QueryException, Schema
+from venomorm.query.grammar import MySQLGrammar, PostgresGrammar
 
 
 @pytest.fixture
@@ -49,7 +49,7 @@ def test_paginate(people):
 
 
 def test_paginators_read_the_page_and_path_from_their_resolvers(people):
-    from snakeorm import Paginator
+    from venomorm import Paginator
 
     request = {"page": "2", "sort": "age"}
     Paginator.currentPageResolver(lambda pageName: request.get(pageName))

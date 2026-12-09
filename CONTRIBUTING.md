@@ -1,7 +1,7 @@
-# Contributing to SnakeORM
+# Contributing to VenomORM
 
-Read the Piravel constitution first:
-https://github.com/Laozofficial/piravel/blob/main/docs/design.md
+Read the Venom constitution first:
+https://github.com/Laozofficial/venom/blob/main/docs/design.md
 
 Rules that matter most here:
 

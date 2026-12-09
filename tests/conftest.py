@@ -1,19 +1,19 @@
-"""Every test runs on SQLite by default. Point SNAKEORM_TEST_DRIVER at mysql or pgsql to run the
+"""Every test runs on SQLite by default. Point VENOMORM_TEST_DRIVER at mysql or pgsql to run the
 same suite against a real server:
 
-    SNAKEORM_TEST_DRIVER=mysql SNAKEORM_TEST_DATABASE=snakeorm_test pytest
-    SNAKEORM_TEST_DRIVER=pgsql SNAKEORM_TEST_PORT=5499 SNAKEORM_TEST_PASSWORD=secret pytest
+    VENOMORM_TEST_DRIVER=mysql VENOMORM_TEST_DATABASE=snakeorm_test pytest
+    VENOMORM_TEST_DRIVER=pgsql VENOMORM_TEST_PORT=5499 VENOMORM_TEST_PASSWORD=secret pytest
 
-Optional: SNAKEORM_TEST_HOST, SNAKEORM_TEST_PORT, SNAKEORM_TEST_USERNAME, SNAKEORM_TEST_PASSWORD.
+Optional: VENOMORM_TEST_HOST, VENOMORM_TEST_PORT, VENOMORM_TEST_USERNAME, VENOMORM_TEST_PASSWORD.
 """
 
 import os
 
 import pytest
 
-from snakeorm import DB, Schema
+from venomorm import DB, Schema
 
-DRIVER = os.environ.get("SNAKEORM_TEST_DRIVER", "sqlite").lower()
+DRIVER = os.environ.get("VENOMORM_TEST_DRIVER", "sqlite").lower()
 
 
 def connectionConfig() -> dict:
@@ -22,11 +22,11 @@ def connectionConfig() -> dict:
     defaults = {"mysql": ("root", "3306"), "mariadb": ("root", "3306"), "pgsql": ("postgres", "5432")}[DRIVER]
     return {
         "driver": DRIVER,
-        "host": os.environ.get("SNAKEORM_TEST_HOST", "127.0.0.1"),
-        "port": os.environ.get("SNAKEORM_TEST_PORT", defaults[1]),
-        "database": os.environ.get("SNAKEORM_TEST_DATABASE", "snakeorm_test"),
-        "username": os.environ.get("SNAKEORM_TEST_USERNAME", defaults[0]),
-        "password": os.environ.get("SNAKEORM_TEST_PASSWORD", ""),
+        "host": os.environ.get("VENOMORM_TEST_HOST", "127.0.0.1"),
+        "port": os.environ.get("VENOMORM_TEST_PORT", defaults[1]),
+        "database": os.environ.get("VENOMORM_TEST_DATABASE", "snakeorm_test"),
+        "username": os.environ.get("VENOMORM_TEST_USERNAME", defaults[0]),
+        "password": os.environ.get("VENOMORM_TEST_PASSWORD", ""),
     }
 
 

@@ -37,8 +37,8 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: pytest -q
         env:
-          SNAKEORM_TEST_DRIVER: mysql
-          SNAKEORM_TEST_DATABASE: snakeorm_test
+          VENOMORM_TEST_DRIVER: mysql
+          VENOMORM_TEST_DATABASE: snakeorm_test
 
   pgsql:
     runs-on: ubuntu-latest
@@ -46,7 +46,7 @@ jobs:
       postgres:
         image: postgres:16-alpine
         env:
-          POSTGRES_PASSWORD: snakeorm
+          POSTGRES_PASSWORD: venomorm
           POSTGRES_DB: snakeorm_test
         ports: ["5432:5432"]
         options: --health-cmd="pg_isready -U postgres" --health-interval=5s --health-timeout=5s --health-retries=20
@@ -58,6 +58,6 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: pytest -q
         env:
-          SNAKEORM_TEST_DRIVER: pgsql
-          SNAKEORM_TEST_DATABASE: snakeorm_test
-          SNAKEORM_TEST_PASSWORD: snakeorm
+          VENOMORM_TEST_DRIVER: pgsql
+          VENOMORM_TEST_DATABASE: snakeorm_test
+          VENOMORM_TEST_PASSWORD: venomorm

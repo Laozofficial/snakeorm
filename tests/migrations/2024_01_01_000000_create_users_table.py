@@ -1,5 +1,5 @@
-from snakeorm.migrations import Migration
-from snakeorm.schema import id, string, timestamps, rememberToken
+from venomorm.migrations import Migration
+from venomorm.schema import id, string, timestamps, rememberToken
 
 class CreateUsersTable(Migration):
     create = 'users'

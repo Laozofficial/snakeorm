@@ -14,8 +14,8 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
-from snakeorm.connection import DB, Connection
-from snakeorm.migrations.migration import Migration
+from venomorm.connection import DB, Connection
+from venomorm.migrations.migration import Migration
 
 
 class MigrationRepository:
@@ -88,7 +88,7 @@ class Migrator:
         return dict(sorted(files.items()))
 
     def resolve(this, name: str, file: Path) -> Migration:
-        moduleName = f"snakeorm_migration_{re.sub(r'[^0-9A-Za-z_]', '_', name)}"
+        moduleName = f"venomorm_migration_{re.sub(r'[^0-9A-Za-z_]', '_', name)}"
         spec = importlib.util.spec_from_file_location(moduleName, file)
         module = importlib.util.module_from_spec(spec)
         sys.modules[moduleName] = module

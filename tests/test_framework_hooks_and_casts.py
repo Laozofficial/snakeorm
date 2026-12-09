@@ -2,7 +2,7 @@
 
 import datetime
 
-from snakeorm import Model, Schema, useDateClass, useNow
+from venomorm import Model, Schema, useDateClass, useNow
 
 
 class Moment(datetime.datetime):
@@ -54,7 +54,7 @@ def test_timestamps_come_from_the_registered_clock():
 
 
 def test_boolean_casts_read_form_strings_like_php():
-    from snakeorm.casts import castToDatabase
+    from venomorm.casts import castToDatabase
 
     assert castToDatabase("0", "boolean") is False and castToDatabase("", "boolean") is False
     assert castToDatabase("false", "bool") is False and castToDatabase("off", "bool") is False

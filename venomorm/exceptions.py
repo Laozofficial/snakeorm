@@ -1,8 +1,8 @@
-class SnakeORMError(Exception):
-    """Base class for everything SnakeORM raises on purpose."""
+class VenomORMError(Exception):
+    """Base class for everything VenomORM raises on purpose."""
 
 
-class QueryException(SnakeORMError):
+class QueryException(VenomORMError):
     """A statement failed. Carries the SQL and bindings so the message teaches."""
 
     def __init__(this, message: str, sql: str = "", bindings: list | tuple = ()) -> None:
@@ -12,7 +12,7 @@ class QueryException(SnakeORMError):
         super().__init__(detail)
 
 
-class ModelNotFound(SnakeORMError):
+class ModelNotFound(VenomORMError):
     """find() came back empty where findOrFail() was called. The HTTP layer turns this into a 404."""
 
     def __init__(this, model: str, ids: list | None = None) -> None:
@@ -22,7 +22,7 @@ class ModelNotFound(SnakeORMError):
         super().__init__(f"No query results for model [{model}]" + (f" {shown}" if shown else ""))
 
 
-class MassAssignmentException(SnakeORMError):
+class MassAssignmentException(VenomORMError):
     def __init__(this, model: str, key: str) -> None:
         super().__init__(
             f"Add [{key}] to the fillable list on the {model} model to allow mass assignment, "
@@ -30,12 +30,12 @@ class MassAssignmentException(SnakeORMError):
         )
 
 
-class RelationNotFound(SnakeORMError):
+class RelationNotFound(VenomORMError):
     def __init__(this, model: str, relation: str) -> None:
         super().__init__(f"Call to undefined relationship [{relation}] on model [{model}].")
 
 
-class ConnectionNotConfigured(SnakeORMError):
+class ConnectionNotConfigured(VenomORMError):
     def __init__(this, name: str, known: list[str]) -> None:
         hint = f" Known connections: {', '.join(known)}." if known else " No connections are configured yet."
         super().__init__(f"Database connection [{name}] not configured.{hint}")

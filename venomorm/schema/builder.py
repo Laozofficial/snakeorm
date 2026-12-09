@@ -20,8 +20,8 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from snakeorm.schema.blueprint import Blueprint
-from snakeorm.schema.grammar import SchemaGrammar, grammarFor
+from venomorm.schema.blueprint import Blueprint
+from venomorm.schema.grammar import SchemaGrammar, grammarFor
 
 
 class SchemaBuilder:
@@ -139,7 +139,7 @@ class _SchemaFacade:
     """`Schema.create(...)` on the default connection; `Schema.connection('pgsql').create(...)` on another."""
 
     def connection(this, name: str | None = None) -> SchemaBuilder:
-        from snakeorm.connection import DB
+        from venomorm.connection import DB
 
         return DB.connection(name).getSchemaBuilder()
 

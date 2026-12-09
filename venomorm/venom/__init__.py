@@ -1,20 +1,20 @@
-"""SnakeORM inside a Piravel app: the bridge, as illuminate/database's DatabaseServiceProvider is
-Laravel's. Piravel's core knows nothing about SnakeORM; this provider tells it where the database is.
+"""VenomORM inside a Venom app: the bridge, as illuminate/database's DatabaseServiceProvider is
+Laravel's. Venom's core knows nothing about VenomORM; this provider tells it where the database is.
 
-Installing snakeorm next to piravel is enough: the provider is discovered through the
-piravel.providers entry point, the way Laravel discovers a package's providers. To use another ORM,
-leave snakeorm out (or list it in dontDiscover in bootstrap/providers.py) and register your own.
+Installing venomorm next to venom is enough: the provider is discovered through the
+venom.providers entry point, the way Laravel discovers a package's providers. To use another ORM,
+leave venomorm out (or list it in dontDiscover in bootstrap/providers.py) and register your own.
 
 What it wires up:
     config/database.py          becomes DB.configure(...), with relative SQLite paths inside the project
     model dates                 come back as Carbon in the app timezone, and timestamps follow Carbon.now()
     Database.connection()       the cache, session, queue, notification and exists/unique rules use it
     NotFound                    Post.findOrFail(7) in a controller answers 404
-    model events                every SnakeORM model event also reaches Event as eloquent.<event>: <Model>
+    model events                every VenomORM model event also reaches Event as eloquent.<event>: <Model>
     pagination                  paginators read ?page= and the URL from the current request
     RefreshDatabase             migrate:fresh on the test database, then DatabaseSeeder when seed = True
     notifications()             Notifiable models read the notifications table through DatabaseNotification
-    piravel tinker              DB, Schema, Model and the rest are already imported
+    venom tinker              DB, Schema, Model and the rest are already imported
 """
 
 from __future__ import annotations
@@ -24,13 +24,13 @@ import importlib
 from pathlib import Path
 from typing import Any
 
-from snakeorm.casts import useDateClass, useNow
-from snakeorm.connection import DB
-from snakeorm.exceptions import ModelNotFound
-from snakeorm.factories import forgetFakers
-from snakeorm.migrations import Migrator
-from snakeorm.model import Model
-from snakeorm.pagination import Paginator
+from venomorm.casts import useDateClass, useNow
+from venomorm.connection import DB
+from venomorm.exceptions import ModelNotFound
+from venomorm.factories import forgetFakers
+from venomorm.migrations import Migrator
+from venomorm.model import Model
+from venomorm.pagination import Paginator
 
 
 class DatabaseNotification(Model):
@@ -57,7 +57,7 @@ class DatabaseNotification(Model):
         return this.getAttribute("read_at") is None
 
 
-class SnakeormRefresher:
+class VenomormRefresher:
     """RefreshDatabase's work: every table dropped, every migration run, DatabaseSeeder if asked."""
 
     def refresh(this, app: Any, seed: bool) -> None:
@@ -73,14 +73,14 @@ class DatabaseServiceProvider:
         this.app = app
 
     def register(this) -> None:
-        from piravel.database import Database
-        from piravel.http.exceptions import NotFound
-        from piravel.notifications import useDatabaseNotificationModel
+        from venom.database import Database
+        from venom.http.exceptions import NotFound
+        from venom.notifications import useDatabaseNotificationModel
 
         this.configureConnections()
         this.useCarbonDates()
         Database.resolveConnectionsUsing(lambda name=None: DB.connection(name))
-        Database.refreshUsing(SnakeormRefresher())
+        Database.refreshUsing(VenomormRefresher())
         NotFound.register(ModelNotFound)
         useDatabaseNotificationModel(DatabaseNotification)
         bridgeModelEvents()
@@ -92,15 +92,15 @@ class DatabaseServiceProvider:
         pass
 
     def tinkerNames(this) -> dict[str, Any]:
-        """What `piravel tinker` has imported already: DB, Schema, Model, the relations, factories."""
-        import snakeorm
+        """What `venom tinker` has imported already: DB, Schema, Model, the relations, factories."""
+        import venomorm
 
-        return {name: getattr(snakeorm, name) for name in snakeorm.__all__ if not name.startswith("_")}
+        return {name: getattr(venomorm, name) for name in venomorm.__all__ if not name.startswith("_")}
 
     def configureConnections(this) -> None:
         """config/database.py in, DB.connection() out. A relative SQLite path is inside the project."""
-        from piravel.support.config import config
-        from piravel.support.env import env
+        from venom.support.config import config
+        from venom.support.env import env
 
         settings = config("database")
         if not isinstance(settings, dict) or not settings.get("connections"):
@@ -121,7 +121,7 @@ class DatabaseServiceProvider:
     def useCarbonDates(this) -> None:
         """Model dates are Carbon in the app timezone, as in Laravel: $post->created_at->diffForHumans().
         Timestamps come from Carbon.now(), so Carbon.setTestNow() freezes them too."""
-        from piravel.support.carbon import Carbon, fromStorage
+        from venom.support.carbon import Carbon, fromStorage
 
         useDateClass(fromStorage)
         useNow(Carbon.now)
@@ -131,12 +131,12 @@ _modelEventsBridged = False
 
 
 def bridgeModelEvents() -> None:
-    """SnakeORM fires its own model events; every one also reaches Piravel's dispatcher as
+    """VenomORM fires its own model events; every one also reaches Venom's dispatcher as
     `eloquent.<event>: <module>.<Model>` and, when the model lists `dispatchesEvents`, as that class."""
     global _modelEventsBridged
     if _modelEventsBridged:
         return
-    from piravel.events import Event
+    from venom.events import Event
 
     original = Model._fireEvent
 
@@ -159,12 +159,12 @@ def bridgeModelEvents() -> None:
 
 def connectPaginators() -> None:
     """Paginators read the page, path and query string of the request being handled."""
-    from piravel.http.resources import currentPage, currentPath, currentQueryString
+    from venom.http.resources import currentPage, currentPath, currentQueryString
 
     Paginator.currentPageResolver(currentPage)
     Paginator.currentPathResolver(currentPath)
     Paginator.queryStringResolver(currentQueryString)
 
 
-__all__ = ["DatabaseNotification", "DatabaseServiceProvider", "SnakeormRefresher", "bridgeModelEvents",
+__all__ = ["DatabaseNotification", "DatabaseServiceProvider", "VenomormRefresher", "bridgeModelEvents",
            "connectPaginators"]

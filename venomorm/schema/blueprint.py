@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from snakeorm.support import plural, singular
+from venomorm.support import plural, singular
 
 
 class ColumnDefinition:
@@ -286,7 +286,7 @@ class Blueprint:
         return this.unsignedBigInteger(name)
 
     def foreignIdFor(this, model: Any, column: str | None = None) -> ColumnDefinition:
-        from snakeorm.support import snake
+        from venomorm.support import snake
 
         name = column or f"{snake(model.__name__)}_{model.primaryKey}"
         return this.foreignId(name)
@@ -437,9 +437,9 @@ class Blueprint:
     # Declarative support: `columns = [id(), string('title')]` --------------------
 
     def addDeclared(this, declared: Any) -> None:
-        """Accepts the helper objects from snakeorm.schema.columns, a dict of name -> helper,
+        """Accepts the helper objects from venomorm.schema.columns, a dict of name -> helper,
         or another Blueprint's columns."""
-        from snakeorm.schema.columns import DeclaredColumn
+        from venomorm.schema.columns import DeclaredColumn
 
         if isinstance(declared, dict):
             for name, item in declared.items():

@@ -20,11 +20,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator
 
-from snakeorm.exceptions import ConnectionNotConfigured, QueryException
-from snakeorm.query.grammar import Grammar, MySQLGrammar, PostgresGrammar, SQLiteGrammar
+from venomorm.exceptions import ConnectionNotConfigured, QueryException
+from venomorm.query.grammar import Grammar, MySQLGrammar, PostgresGrammar, SQLiteGrammar
 
 if TYPE_CHECKING:
-    from snakeorm.query.builder import Builder
+    from venomorm.query.builder import Builder
 
 GRAMMARS: dict[str, type[Grammar]] = {
     "sqlite": SQLiteGrammar,
@@ -77,7 +77,7 @@ class Connection:
                 import pymysql
                 import pymysql.cursors
             except ImportError as missing:
-                raise ImportError("MySQL needs the PyMySQL driver. Install it with: pip install snakeorm[mysql] (or pip install piravel[mysql] in a Piravel app)") from missing
+                raise ImportError("MySQL needs the PyMySQL driver. Install it with: pip install venom-orm[mysql] (or pip install venom-framework[mysql] in a Venom app)") from missing
             return pymysql.connect(
                 host=this.config.get("host", "127.0.0.1"),
                 port=int(this.config.get("port", 3306)),
@@ -92,7 +92,7 @@ class Connection:
             import psycopg
             from psycopg.rows import dict_row
         except ImportError as missing:
-            raise ImportError("PostgreSQL needs the psycopg driver. Install it with: pip install snakeorm[pgsql] (or pip install piravel[pgsql] in a Piravel app)") from missing
+            raise ImportError("PostgreSQL needs the psycopg driver. Install it with: pip install venom-orm[pgsql] (or pip install venom-framework[pgsql] in a Venom app)") from missing
         return psycopg.connect(
             host=this.config.get("host", "127.0.0.1"),
             port=int(this.config.get("port", 5432)),
@@ -264,17 +264,17 @@ class Connection:
     # Builders -------------------------------------------------------------
 
     def table(this, table: str, alias: str | None = None) -> "Builder":
-        from snakeorm.query.builder import Builder
+        from venomorm.query.builder import Builder
 
         return Builder(this).from_(table if alias is None else f"{table} as {alias}")
 
     def query(this) -> "Builder":
-        from snakeorm.query.builder import Builder
+        from venomorm.query.builder import Builder
 
         return Builder(this)
 
     def getSchemaBuilder(this):
-        from snakeorm.schema.builder import SchemaBuilder
+        from venomorm.schema.builder import SchemaBuilder
 
         return SchemaBuilder(this)
 

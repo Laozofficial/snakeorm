@@ -1,5 +1,5 @@
-from snakeorm.migrations import Migration
-from snakeorm.schema import string
+from venomorm.migrations import Migration
+from venomorm.schema import string
 
 class AddSlugToPosts(Migration):
     table = 'posts'

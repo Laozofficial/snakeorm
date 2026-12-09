@@ -27,7 +27,7 @@ import string
 import uuid
 from typing import Any, Callable, Iterable
 
-from snakeorm.casts import _asDateClass, now
+from venomorm.casts import _asDateClass, now
 
 
 class Sequence:
@@ -173,7 +173,7 @@ class Factory:
         raise AttributeError(f"{type(this).__name__} has no attribute {name}")
 
     def _relatedFactory(this, relation: str, singular: bool = False) -> "Factory":
-        from snakeorm.support import singular as toSingular
+        from venomorm.support import singular as toSingular
 
         modelName = relation[:1].upper() + relation[1:]
         if not singular:
@@ -233,7 +233,7 @@ class Factory:
         return attributes
 
     def _foreignKeyFor(this, relationName: str, parent: Any) -> str:
-        from snakeorm.support import snake
+        from venomorm.support import snake
 
         modelClass = this.modelName()
         declarations = getattr(modelClass, "_relationDeclarations", {})
@@ -328,7 +328,7 @@ class Factory:
                     child.forceFill(extra).save()
 
     def _collection(this, models: list[Any]) -> Any:
-        from snakeorm.collection import Collection
+        from venomorm.collection import Collection
 
         modelClass = this.modelName()
         newCollection = getattr(modelClass, "newCollection", None)
@@ -358,7 +358,7 @@ def resolveFactory(modelName: str) -> Factory:
         if error.name not in {moduleName, "database", "database.factories"}:
             raise
         raise LookupError(f"No factory found for {modelName}: expected database/factories/{modelName}Factory.py. "
-                          f"Create one with: piravel make:factory {modelName}Factory") from None
+                          f"Create one with: venom make:factory {modelName}Factory") from None
     factoryClass = getattr(module, f"{modelName}Factory", None)
     if factoryClass is None:
         for value in vars(module).values():
@@ -421,7 +421,7 @@ def _camel(name: str) -> str:
 
 
 def _guessRelation(factory: Any, parent: Any) -> str:
-    from snakeorm.support import plural
+    from venomorm.support import plural
 
     modelClass = factory.modelName() if isinstance(factory, Factory) else type(factory)
     name = _camel(modelClass.__name__)

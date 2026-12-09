@@ -1,10 +1,12 @@
-# SnakeORM
+# VenomORM
 
-Eloquent for Python. The database layer of [Piravel](https://github.com/Laozofficial/piravel),
+> Install with `pip install venom-orm`, import with `from venomorm import Model`.
+
+Eloquent for Python. The database layer of [Venom](https://github.com/Laozofficial/venom),
 usable on its own.
 
 ```python
-from snakeorm import Model, HasMany, BelongsTo, Scope
+from venomorm import Model, HasMany, BelongsTo, Scope
 
 class Post(Model):
     fillable = ['title', 'body', 'published']
@@ -54,11 +56,11 @@ Relation.morphMap({'post': 'Post', 'video': 'Video'})  # store short names in *_
 
 ## Migrations
 
-Declarative, the Piravel default:
+Declarative, the Venom default:
 
 ```python
-from snakeorm import Migration
-from snakeorm.schema import id, foreignId, string, text, boolean, timestamps, softDeletes
+from venomorm import Migration
+from venomorm.schema import id, foreignId, string, text, boolean, timestamps, softDeletes
 
 class CreatePostsTable(Migration):
     create = 'posts'
@@ -76,7 +78,7 @@ class CreatePostsTable(Migration):
 Or exactly as Laravel writes them:
 
 ```python
-from snakeorm import Migration, Schema
+from venomorm import Migration, Schema
 
 class AddSlugToPosts(Migration):
     def up(this):
@@ -89,13 +91,13 @@ class AddSlugToPosts(Migration):
 ```
 
 `Migrator('database/migrations').run()`, `.rollback()`, `.reset()`, `.fresh()`, `.status()`
-and `run(pretend=True)` do what `php artisan migrate` and friends do; inside a Piravel app they are the
+and `run(pretend=True)` do what `php artisan migrate` and friends do; inside a Venom app they are the
 `migrate`, `migrate:rollback`, `migrate:fresh` and `migrate:status` commands.
 
 ## Connections
 
 ```python
-from snakeorm import DB
+from venomorm import DB
 
 DB.configure({
     'default': 'sqlite',
@@ -114,13 +116,13 @@ DB.enableQueryLog(); DB.getQueryLog()
 SQLite uses the standard library. For a server, install the extra that names it:
 
 ```
-pip install snakeorm[mysql]      # also: snakeorm[mariadb]
-pip install snakeorm[pgsql]      # also: snakeorm[postgres]
-pip install snakeorm[all]
+pip install venom-orm[mysql]      # also: venomorm[mariadb]
+pip install venom-orm[pgsql]      # also: venomorm[postgres]
+pip install venom-orm[all]
 ```
 
 The test suite runs unchanged on all three; `tests/conftest.py` explains the
-`SNAKEORM_TEST_DRIVER` switch. The query and schema grammars are SnakeORM's own, written
+`VENOMORM_TEST_DRIVER` switch. The query and schema grammars are VenomORM's own, written
 against the DB-API drivers directly, so what you see in `toSql()` is exactly what runs.
 
 ## What is inside
@@ -142,37 +144,37 @@ against the DB-API drivers directly, so what you see in `toSql()` is exactly wha
 - Seeders and factories: `Seeder` with `call()`, `Factory` with states, sequences,
   relationships (`has`, `for_`) and `fake()` (Faker when installed, a built-in generator otherwise)
 
-## Inside a Piravel app
+## Inside a Venom app
 
-SnakeORM is Piravel's default ORM, not a part of it: the framework never imports it, and an app
-can use another ORM instead. Installed next to Piravel, `snakeorm.piravel.DatabaseServiceProvider`
-is discovered through the `piravel.providers` entry point, the way Laravel discovers a package's
+VenomORM is Venom's default ORM, not a part of it: the framework never imports it, and an app
+can use another ORM instead. Installed next to Venom, `venomorm.venom.DatabaseServiceProvider`
+is discovered through the `venom.providers` entry point, the way Laravel discovers a package's
 providers, and it:
 
 - configures `DB` from `config/database.py`, with SQLite paths relative to the project
 - makes model dates Carbon in the app timezone, with timestamps from `Carbon.now()`
-- gives Piravel's cache, sessions, queue, notifications and `exists`/`unique` rules their connection
-- turns `ModelNotFound` into a 404, and fires every model event on Piravel's `Event` dispatcher
+- gives Venom's cache, sessions, queue, notifications and `exists`/`unique` rules their connection
+- turns `ModelNotFound` into a 404, and fires every model event on Venom's `Event` dispatcher
 - reads the page and URL for paginators from the current request
 - runs `RefreshDatabase` (migrate fresh, then `DatabaseSeeder` when `seed = True`)
 - adds `migrate`, `migrate:rollback`, `migrate:reset`, `migrate:refresh`, `migrate:fresh`,
-  `migrate:status` and `db:seed` to the `piravel` command, and `DB`, `Schema` and the models to
-  `piravel tinker`
+  `migrate:status` and `db:seed` to the `venom` command, and `DB`, `Schema` and the models to
+  `venom tinker`
 
-An app that wants another ORM adds `dontDiscover = ['snakeorm']` to `bootstrap/providers.py`.
+An app that wants another ORM adds `dontDiscover = ['venomorm']` to `bootstrap/providers.py`.
 
 ## Design
 
-SnakeORM follows the Piravel constitution:
-[docs/design.md](https://github.com/Laozofficial/piravel/blob/main/docs/design.md).
+VenomORM follows the Venom constitution:
+[docs/design.md](https://github.com/Laozofficial/venom/blob/main/docs/design.md).
 camelCase API, `this` not `self`, Laravel's names everywhere. Reserved words get a trailing
 underscore: `with_()` (also `load()`), `exclude()` for `except()`.
 
 ## Development
 
 ```
-git clone https://github.com/Laozofficial/snakeorm
-cd snakeorm
+git clone https://github.com/Laozofficial/venom-orm
+cd venomorm
 pip install -e ".[dev]"
 pytest
 ```

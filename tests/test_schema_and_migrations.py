@@ -2,10 +2,10 @@ from pathlib import Path
 
 import pytest
 
-from snakeorm import DB, QueryException
-from snakeorm.migrations import Migrator
-from snakeorm.schema import Blueprint, Schema
-from snakeorm.schema.grammar import MySQLSchemaGrammar, PostgresSchemaGrammar
+from venomorm import DB, QueryException
+from venomorm.migrations import Migrator
+from venomorm.schema import Blueprint, Schema
+from venomorm.schema.grammar import MySQLSchemaGrammar, PostgresSchemaGrammar
 
 FIXTURES = Path(__file__).parent / "migrations"
 
@@ -114,8 +114,8 @@ def test_other_grammars_compile_alter():
 
 
 def test_declarative_list_form_names_columns_positionally():
-    from snakeorm import Migration
-    from snakeorm.schema import decimal, foreignId, id, string, timestamps
+    from venomorm import Migration
+    from venomorm.schema import decimal, foreignId, id, string, timestamps
 
     class CreateOrdersTable(Migration):
         create = "orders"

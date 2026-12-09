@@ -12,12 +12,12 @@ import copy
 import math
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 
-from snakeorm.collection import Collection
-from snakeorm.exceptions import QueryException
-from snakeorm.pagination import LengthAwarePaginator, Paginator
+from venomorm.collection import Collection
+from venomorm.exceptions import QueryException
+from venomorm.pagination import LengthAwarePaginator, Paginator
 
 if TYPE_CHECKING:
-    from snakeorm.connection import Connection
+    from venomorm.connection import Connection
 
 OPERATORS = {
     "=", "<", ">", "<=", ">=", "<>", "!=", "<=>", "like", "like binary", "not like", "ilike",
@@ -104,7 +104,7 @@ class Builder:
         return this
 
     def selectRaw(this, expression: str, bindings: Iterable[Any] = ()) -> "Builder":
-        from snakeorm.connection import Expression
+        from venomorm.connection import Expression
 
         this.addSelect(Expression(expression))
         this.bindings["select"] += list(bindings)
@@ -584,13 +584,13 @@ class Builder:
         return True
 
     def increment(this, column: str, amount: int | float = 1, extra: dict | None = None) -> int:
-        from snakeorm.connection import Expression
+        from venomorm.connection import Expression
 
         wrapped = this.grammar.wrap(column)
         return this.update({column: Expression(f"{wrapped} + {amount}"), **(extra or {})})
 
     def decrement(this, column: str, amount: int | float = 1, extra: dict | None = None) -> int:
-        from snakeorm.connection import Expression
+        from venomorm.connection import Expression
 
         wrapped = this.grammar.wrap(column)
         return this.update({column: Expression(f"{wrapped} - {amount}"), **(extra or {})})
@@ -638,7 +638,7 @@ class Builder:
         return copyOf
 
     def _addBinding(this, value: Any) -> None:
-        from snakeorm.connection import Expression
+        from venomorm.connection import Expression
 
         if not isinstance(value, Expression):
             this.bindings["where"].append(value)
@@ -649,7 +649,7 @@ class Builder:
 
 def _withoutExpressions(values: Iterable[Any]) -> list[Any]:
     """Raw expressions are already inside the SQL text, so they are not bindings."""
-    from snakeorm.connection import Expression
+    from venomorm.connection import Expression
 
     return [value for value in values if not isinstance(value, Expression)]
 

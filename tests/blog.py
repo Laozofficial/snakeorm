@@ -1,6 +1,6 @@
-"""Models shared by the tests. Written the way a Piravel app would write them."""
+"""Models shared by the tests. Written the way a Venom app would write them."""
 
-from snakeorm import Attribute, BelongsTo, BelongsToMany, HasMany, Model, Scope, SoftDeletes
+from venomorm import Attribute, BelongsTo, BelongsToMany, HasMany, Model, Scope, SoftDeletes
 
 
 class User(Model):

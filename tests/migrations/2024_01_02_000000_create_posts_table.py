@@ -1,5 +1,5 @@
-from snakeorm.migrations import Migration
-from snakeorm.schema import Schema
+from venomorm.migrations import Migration
+from venomorm.schema import Schema
 
 class CreatePostsTable(Migration):
     def up(this):

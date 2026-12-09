@@ -1,21 +1,21 @@
-"""SnakeORM: Eloquent for Python."""
+"""VenomORM: Eloquent for Python."""
 
-from snakeorm.casts import useDateClass, useNow
-from snakeorm.collection import Collection
-from snakeorm.connection import DB, Connection, DatabaseManager, Expression
-from snakeorm.eloquent import EloquentBuilder
-from snakeorm.factories import CrossJoinSequence, Factory, HasFactory, Sequence, fake
-from snakeorm.exceptions import MassAssignmentException, ModelNotFound, QueryException, RelationNotFound
-from snakeorm.migrations import Migration, Migrator
-from snakeorm.model import Attribute, Model, Scope, SoftDeletes
-from snakeorm.pagination import LengthAwarePaginator, Paginator
-from snakeorm.query.builder import Builder
-from snakeorm.relations import (
+from venomorm.casts import useDateClass, useNow
+from venomorm.collection import Collection
+from venomorm.connection import DB, Connection, DatabaseManager, Expression
+from venomorm.eloquent import EloquentBuilder
+from venomorm.factories import CrossJoinSequence, Factory, HasFactory, Sequence, fake
+from venomorm.exceptions import MassAssignmentException, ModelNotFound, QueryException, RelationNotFound
+from venomorm.migrations import Migration, Migrator
+from venomorm.model import Attribute, Model, Scope, SoftDeletes
+from venomorm.pagination import LengthAwarePaginator, Paginator
+from venomorm.query.builder import Builder
+from venomorm.relations import (
     BelongsTo, BelongsToMany, HasMany, HasManyThrough, HasOne, HasOneThrough, MorphedByMany, MorphMany, MorphOne,
     MorphTo, MorphToMany, Pivot, Relation,
 )
-from snakeorm.schema import Blueprint, Schema
-from snakeorm.seeding import Seeder
+from venomorm.schema import Blueprint, Schema
+from venomorm.seeding import Seeder
 
 __version__ = "0.0.1"
 
