@@ -264,3 +264,33 @@ def test_morph_map_stores_the_alias(library):
     assert note.noteable_type == "video"
     assert note.noteable.title == "Launch film"
     assert Note.with_("noteable").first().noteable.title == "Launch film"
+
+
+def test_declarative_migrations_take_morphs():
+    from snakeorm import Migration
+    from snakeorm.schema import id, morphs, nullableMorphs, string
+
+    class CreateReactionsTable(Migration):
+        create = "reactions"
+        columns = {"id": id(), "reactable": morphs(), "source": nullableMorphs(), "emoji": string()}
+
+    CreateReactionsTable().up()
+    assert {"reactable_type", "reactable_id", "source_type", "source_id", "emoji"} <= set(Schema.getColumnListing("reactions"))
+
+
+def test_paginate_keeps_with_count(library):
+    library["first"].notes().create({"body": "one"})
+    library["first"].notes().create({"body": "two"})
+    page = Article.withCount("notes").orderBy("id").paginate(2, page=1)
+    assert page.total() == 4
+    assert [article.notes_count for article in page] == [2, 0]
+    simple = Article.withCount("notes").orderBy("id").simplePaginate(2, page=1)
+    assert [article.notes_count for article in simple][:2] == [2, 0]
+
+
+def test_blueprint_primary_takes_a_composite_key():
+    with Schema.create("memberships") as table:
+        table.unsignedBigInteger("team_id")
+        table.unsignedBigInteger("member_id")
+        table.primary(["team_id", "member_id"])
+    assert Schema.hasTable("memberships")
