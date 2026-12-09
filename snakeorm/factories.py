@@ -452,6 +452,13 @@ def fake(locale: str | None = None) -> Any:
     return generator
 
 
+def forgetFakers() -> None:
+    """Start every fake() over, unique() memory included. A framework calls it for each new
+    application, as Laravel builds a new Faker per test, so unique values do not run out
+    across a long test run."""
+    _fakers.clear()
+
+
 class _CamelCaseFaker:
     """Lets Laravel's camelCase calls reach Python Faker's snake_case providers."""
 
@@ -875,4 +882,4 @@ class SimpleFaker:
         return this.random.choice(["am", "pm"])
 
 
-__all__ = ["CrossJoinSequence", "Factory", "HasFactory", "Sequence", "SimpleFaker", "fake", "resolveFactory"]
+__all__ = ["CrossJoinSequence", "Factory", "HasFactory", "Sequence", "SimpleFaker", "fake", "forgetFakers", "resolveFactory"]

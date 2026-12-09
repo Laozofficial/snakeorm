@@ -27,6 +27,7 @@ from typing import Any
 from snakeorm.casts import useDateClass, useNow
 from snakeorm.connection import DB
 from snakeorm.exceptions import ModelNotFound
+from snakeorm.factories import forgetFakers
 from snakeorm.migrations import Migrator
 from snakeorm.model import Model
 from snakeorm.pagination import Paginator
@@ -84,6 +85,8 @@ class DatabaseServiceProvider:
         useDatabaseNotificationModel(DatabaseNotification)
         bridgeModelEvents()
         connectPaginators()
+        # A new app gets a new fake(), as Laravel's does: unique() starts over for every test
+        forgetFakers()
 
     def boot(this) -> None:
         pass
