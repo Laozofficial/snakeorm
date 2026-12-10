@@ -137,6 +137,8 @@ class EloquentBuilder:
                 subquery.columns = [Expression("count(*)")]
                 if constraint is not None:
                     constraint(subquery)
+                # An orderBy in the relationship means nothing to a count, and PostgreSQL refuses it.
+                subquery.orders, subquery.bindings["order"] = [], []
                 this.query.columns.append(Expression(f"({subquery.toSql()}) as {this.query.grammar.wrapValue(alias)}"))
                 this.query.bindings["select"] += subquery.getBindings()
         return this
@@ -152,6 +154,7 @@ class EloquentBuilder:
         if callback is not None:
             callback(subquery)
         subquery._applyGlobalScopes()
+        subquery.query.orders, subquery.query.bindings["order"] = [], []
         if operator == ">=" and count == 1:
             this.query.whereExists(subquery.query, boolean)
         elif operator == "<" and count == 1:
