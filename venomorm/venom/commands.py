@@ -20,6 +20,7 @@ from venom.console import Command
 from venom.support.project import bootApplication
 
 from venomorm.migrations import Migrator
+from venomorm.venom.modeltypes import STUB_FOLDER, usesModelTypes, writeModelTypes
 from venomorm.seeding import Seeder
 
 
@@ -56,19 +57,11 @@ class DbSeedCommand(Command):
 
 
 
-STUB_FOLDER = ".venom/types"
 PYRIGHT_BLOCK = (
     "\n[tool.pyright]\n"
     "# Model types written by `venom model:types`. To stop using them, delete this section and the .venom folder.\n"
     f'stubPath = "{STUB_FOLDER}"\n'
 )
-
-
-def writeModelTypes(basePath: Path) -> list[Path]:
-    """Write the model stubs into the project's hidden .venom/types folder."""
-    from venomorm.stubs import writeModelStubs
-
-    return writeModelStubs("app.Models", basePath / STUB_FOLDER, dateType=("venom", "Carbon"))
 
 
 class ModelTypesCommand(Command):
@@ -114,7 +107,7 @@ class MigrateBaseCommand(Command):
     def refreshModelTypes(this) -> None:
         """Only for an app that already uses model types: after its tables change, so do its stubs."""
         basePath = Path(bootApplication().basePath)
-        if not (basePath / STUB_FOLDER).is_dir():
+        if not usesModelTypes(basePath):
             return
         try:
             writeModelTypes(basePath)
