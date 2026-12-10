@@ -122,6 +122,25 @@ class SchemaBuilder:
             "where table_schema = current_schema() and table_name = %s order by ordinal_position", [table])
         return {row["name"]: str(row["type"]).lower() for row in rows}
 
+    def getColumns(this, table: str) -> list[dict[str, Any]]:
+        """Each column with its type and whether it takes NULL:
+        [{'name': 'id', 'type': 'integer', 'nullable': False}, {'name': 'body', 'type': 'text', 'nullable': True}]."""
+        driver = this.connection.driver
+        if driver == "sqlite":
+            rows = this.connection.select(f"pragma table_info({this.grammar.wrapTable(table)})")
+            return [{"name": row["name"], "type": str(row["type"] or "").lower(),
+                     "nullable": not row["notnull"] and not row["pk"]} for row in rows]
+        if driver in ("mysql", "mariadb"):
+            rows = this.connection.select(
+                "select column_name as name, column_type as type, is_nullable as nullable from information_schema.columns "
+                "where table_schema = database() and table_name = %s order by ordinal_position", [table])
+        else:
+            rows = this.connection.select(
+                "select column_name as name, data_type as type, is_nullable as nullable from information_schema.columns "
+                "where table_schema = current_schema() and table_name = %s order by ordinal_position", [table])
+        return [{"name": row["name"], "type": str(row["type"]).lower(), "nullable": str(row["nullable"]).upper() == "YES"}
+                for row in rows]
+
     def getColumnListing(this, table: str) -> list[str]:
         driver = this.connection.driver
         if driver == "sqlite":

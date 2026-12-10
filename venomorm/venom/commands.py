@@ -8,11 +8,13 @@ entry points in VenomORM's pyproject.toml.
     venom migrate:fresh --seed
     venom migrate:status
     venom db:seed --class=UserSeeder
+    venom model:types
 """
 
 from __future__ import annotations
 
 import importlib
+from pathlib import Path
 
 from venom.console import Command
 from venom.support.project import bootApplication
@@ -54,7 +56,71 @@ class DbSeedCommand(Command):
 
 
 
+STUB_FOLDER = ".venom/types"
+PYRIGHT_BLOCK = (
+    "\n[tool.pyright]\n"
+    "# Model types written by `venom model:types`. To stop using them, delete this section and the .venom folder.\n"
+    f'stubPath = "{STUB_FOLDER}"\n'
+)
+
+
+def writeModelTypes(basePath: Path) -> list[Path]:
+    """Write the model stubs into the project's hidden .venom/types folder."""
+    from venomorm.stubs import writeModelStubs
+
+    return writeModelStubs("app.Models", basePath / STUB_FOLDER, dateType=("venom", "Carbon"))
+
+
+class ModelTypesCommand(Command):
+    signature = (
+        "model:types {--no-config : Write the stubs only, without touching pyproject.toml or .gitignore}"
+    )
+    description = "Write type stubs for your models, so your editor knows their columns and relationships"
+
+    def handle(this) -> int:
+        application = bootApplication()
+        basePath = Path(application.basePath)
+        if not (basePath / "app" / "Models").is_dir():
+            this.fail("There is no app/Models folder to describe.")
+        written = writeModelTypes(basePath)
+        models = [path for path in written if path.name != "__init__.pyi"]
+        this.info(f"Model types written for {len(models)} model file(s) to {STUB_FOLDER}.")
+        if not this.hasOption("no-config"):
+            this.configureEditor(basePath)
+        this.comment("Run `venom model:types` again after changing a model; `venom migrate` refreshes them for you.")
+        return 0
+
+    def configureEditor(this, basePath: Path) -> None:
+        pyproject = basePath / "pyproject.toml"
+        if pyproject.is_file():
+            text = pyproject.read_text(encoding="utf-8")
+            if "[tool.pyright]" not in text:
+                pyproject.write_text(text.rstrip("\n") + "\n" + PYRIGHT_BLOCK, encoding="utf-8")
+                this.line("Pointed editors at the stubs: [tool.pyright] stubPath in pyproject.toml.")
+            elif "stubPath" not in text:
+                pyproject.write_text(text.replace("[tool.pyright]\n", f'[tool.pyright]\nstubPath = "{STUB_FOLDER}"\n', 1), encoding="utf-8")
+                this.line("Pointed editors at the stubs: stubPath in [tool.pyright] of pyproject.toml.")
+            elif STUB_FOLDER not in text:
+                this.warn(f'pyproject.toml already sets a stubPath. Point it at "{STUB_FOLDER}" for editors to read the model types.')
+        gitignore = basePath / ".gitignore"
+        if gitignore.is_file():
+            lines = gitignore.read_text(encoding="utf-8").splitlines()
+            if not any(line.strip() in ("/.venom/", ".venom/", ".venom", "/.venom") for line in lines):
+                gitignore.write_text("\n".join(lines).rstrip("\n") + "\n/.venom/\n", encoding="utf-8")
+                this.line("Left the generated stubs out of git: /.venom/ in .gitignore.")
+
+
 class MigrateBaseCommand(Command):
+    def refreshModelTypes(this) -> None:
+        """Only for an app that already uses model types: after its tables change, so do its stubs."""
+        basePath = Path(bootApplication().basePath)
+        if not (basePath / STUB_FOLDER).is_dir():
+            return
+        try:
+            writeModelTypes(basePath)
+        except Exception as problem:  # noqa: BLE001  (stale stubs must never fail a migration)
+            this.warn(f"Model types were not refreshed: {problem}")
+
     def migrator(this) -> Migrator:
         application = bootApplication()
         connectionName = this.option("database") if this.hasOption("database") else None
@@ -79,6 +145,7 @@ class MigrateCommand(MigrateBaseCommand):
     def handle(this) -> int:
         this.migrator().run(pretend=this.hasOption("pretend"), step=this.hasOption("step"))
         if not this.hasOption("pretend"):
+            this.refreshModelTypes()
             this.seedIfAsked()
         return 0
 
@@ -94,6 +161,8 @@ class MigrateRollbackCommand(MigrateBaseCommand):
     def handle(this) -> int:
         steps = int(this.option("step")) if this.hasOption("step") else None
         this.migrator().rollback(steps=steps, pretend=this.hasOption("pretend"))
+        if not this.hasOption("pretend"):
+            this.refreshModelTypes()
         return 0
 
 
@@ -103,6 +172,8 @@ class MigrateResetCommand(MigrateBaseCommand):
 
     def handle(this) -> int:
         this.migrator().reset(pretend=this.hasOption("pretend"))
+        if not this.hasOption("pretend"):
+            this.refreshModelTypes()
         return 0
 
 
@@ -116,6 +187,7 @@ class MigrateRefreshCommand(MigrateBaseCommand):
 
     def handle(this) -> int:
         this.migrator().refresh()
+        this.refreshModelTypes()
         this.seedIfAsked()
         return 0
 
@@ -130,6 +202,7 @@ class MigrateFreshCommand(MigrateBaseCommand):
 
     def handle(this) -> int:
         this.migrator().fresh()
+        this.refreshModelTypes()
         this.seedIfAsked()
         return 0
 

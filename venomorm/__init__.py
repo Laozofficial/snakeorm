@@ -7,7 +7,7 @@ from venomorm.eloquent import EloquentBuilder
 from venomorm.exceptions import MassAssignmentException, ModelNotFound, QueryException, RelationNotFound
 from venomorm.factories import CrossJoinSequence, Factory, HasFactory, Sequence, fake
 from venomorm.migrations import Migration, Migrator
-from venomorm.model import Attribute, Model, Scope, SoftDeletes
+from venomorm.model import Attribute, Model, RelatedCollection, Scope, SoftDeletes
 from venomorm.pagination import LengthAwarePaginator, Paginator
 from venomorm.query.builder import Builder
 from venomorm.relations import (
@@ -28,14 +28,14 @@ from venomorm.relations import (
 from venomorm.schema import Blueprint, Schema
 from venomorm.seeding import Seeder
 
-__version__ = "0.0.3"
+__version__ = "0.0.4"
 
 __all__ = [
     "Attribute", "BelongsTo", "BelongsToMany", "Builder", "Collection", "Connection", "CrossJoinSequence", "DB",
     "DatabaseManager", "EloquentBuilder", "Expression", "Factory", "HasFactory", "HasMany", "HasManyThrough", "HasOne", "HasOneThrough",
     "LengthAwarePaginator", "MassAssignmentException", "Blueprint", "Migration", "Migrator", "Model",
     "ModelNotFound", "MorphedByMany", "MorphMany", "MorphOne", "MorphTo", "MorphToMany", "Paginator", "Pivot",
-    "QueryException", "Relation", "RelationNotFound", "Schema", "Scope", "Seeder", "Sequence", "SoftDeletes",
+    "QueryException", "RelatedCollection", "Relation", "RelationNotFound", "Schema", "Scope", "Seeder", "Sequence", "SoftDeletes",
     "fake", "useDateClass",
     "useNow", "__version__",
 ]

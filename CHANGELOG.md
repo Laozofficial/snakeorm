@@ -11,6 +11,15 @@ read and patched:
 
 ## [Unreleased]
 
+## [0.0.4] - 2026-12-10
+
+### Added
+
+- `venom model:types` writes type stubs for the app's models into a hidden `.venom/types` folder. An editor then knows each model's columns (typed from the table and the casts), its relationships (`post.author` is a User, `post.comments` a collection of Comments), and that `Post.find()` returns a Post. A name that is neither a column nor a relationship, such as `post.author_id`, is flagged. It is opt-in: nothing is written until the command runs, and Python never reads the stubs.
+- The command points pyright and Pylance at the folder (`[tool.pyright] stubPath` in pyproject.toml) and keeps the folder out of git. `venom migrate` refreshes the stubs, but only in an app that already uses them.
+- `Schema.getColumns(table)` lists each column with its type and whether it takes NULL.
+- `Collection` is generic: `Collection[Post]` in a type hint. `RelatedCollection` is what a to-many relationship reads as, and is now public.
+
 ## [0.0.2] - 2026-12-09
 
 ### Added
