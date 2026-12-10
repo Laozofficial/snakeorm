@@ -1,4 +1,10 @@
-"""Relationships, declared on a model as class attributes:
+"""Relationships, declared on a model as class attributes, or written as methods as in Laravel:
+
+    class Post(Model):
+        def comments(this):
+            return this.hasMany(Comment)
+
+or as class attributes:
 
     class Post(Model):
         author   = BelongsTo('User')
@@ -13,7 +19,7 @@
     class Comment(Model):
         commentable = MorphTo()
 
-Reading `post.comments` runs the query once and caches the Collection on the
+Both kinds behave the same. Reading `post.comments` runs the query once and caches the Collection on the
 instance. Calling `post.comments()` returns the relationship itself, for
 `post.comments().where(...)` or `post.comments().create(...)`. Related models can
 be named by string so files do not need to import each other in a circle.
@@ -21,6 +27,10 @@ be named by string so files do not need to import each other in a circle.
 
 from __future__ import annotations
 
+import contextvars
+import dis
+import functools
+import sys
 from typing import TYPE_CHECKING, Any, Callable
 
 from venomorm.casts import now
@@ -50,6 +60,11 @@ class RelationDeclaration:
     def __get__(this, instance: "Model | None", owner: type) -> Any:
         if instance is None:
             return this
+        if _calledRightAway(sys._getframe(1), this.name):
+            # post.comments(): the relationship, as in Laravel, without loading the rows first.
+            # It also works when nothing is related yet: user.profile().create({...}).
+            instance.unsetRelation(this.name)
+            return functools.partial(instance.relation, this.name)
         return instance._relationValue(this.name)
 
     def __set__(this, instance: "Model", value: Any) -> None:
@@ -79,6 +94,72 @@ class RelationDeclaration:
     def withDefault(this, attributes: dict | Callable | bool = True) -> "RelationDeclaration":
         this.options["default"] = attributes
         return this
+
+
+@functools.lru_cache(maxsize=4096)
+def _attributeLoads(code: Any) -> dict[int, tuple[Any, bool]]:
+    """For each attribute read in this code: its name, and whether the very next step calls the
+    result with no arguments, as in `post.comments()`."""
+    found: dict[int, tuple[Any, bool]] = {}
+    instructions = list(dis.get_instructions(code))
+    for index, instruction in enumerate(instructions[:-1]):
+        if instruction.opname in ("LOAD_ATTR", "LOAD_METHOD"):
+            following = instructions[index + 1]
+            found[instruction.offset] = (instruction.argval, following.opname in ("CALL", "PRECALL") and following.arg == 0)
+    return found
+
+
+def _calledRightAway(frame: Any, name: str | None) -> bool:
+    """True when the caller reads the relationship only to call it: post.comments(). Any doubt
+    means False, and the rows load as they would for post.comments."""
+    try:
+        entry = _attributeLoads(frame.f_code).get(frame.f_lasti)
+    except Exception:  # noqa: BLE001  (an interpreter whose bytecode reads differently)
+        return False
+    return entry is not None and entry[0] == name and entry[1]
+
+
+# While a relationship method runs: its name, and whether it runs for eager loading or has()
+# (no parent row to constrain by), as Laravel's Relation::noConstraints does.
+_currentRelation: contextvars.ContextVar[tuple[str, bool] | None] = contextvars.ContextVar("venomorm_relation", default=None)
+
+
+def currentRelation() -> tuple[str, bool] | None:
+    return _currentRelation.get()
+
+
+class RelationMethod(RelationDeclaration):
+    """A relationship written as a method, as Laravel writes them:
+
+        def comments(this):
+            return this.hasMany(Comment)
+
+    `post.comments` reads the related rows (loaded once and remembered), `post.comments()`
+    is the relationship, and eager loading, has() and withCount() find it by name."""
+
+    def __init__(this, function: Callable[..., Any], name: str | None = None) -> None:
+        super().__init__(None)
+        this.function = function
+        this.name = name or function.__name__
+        this.__doc__ = function.__doc__
+        this.__wrapped__ = function
+
+    def bind(this, parent: "Model | None", parentClass: type["Model"] | None = None) -> "Relation":
+        owner = parentClass or type(parent)
+        target = parent if parent is not None else owner()
+        token = _currentRelation.set((this.name, parent is None))
+        try:
+            relation = this.function(target)
+        finally:
+            _currentRelation.reset(token)
+        if not isinstance(relation, Relation):
+            raise TypeError(f"{owner.__name__}.{this.name}() looks like a relationship but returned "
+                            f"{type(relation).__name__}. A relationship method returns this.hasMany(...), "
+                            "this.belongsTo(...) or another relationship, optionally with where() and the like.")
+        return relation
+
+    def resolveRelated(this) -> type["Model"]:
+        raise TypeError(f"{this.name} is a relationship method: bind it to a model to see what it relates to.")
 
 
 _morphMap: dict[str, Any] = {}
@@ -133,10 +214,37 @@ class Relation:
     def defaultValue(this) -> Any:
         return None
 
+    # Constraints written inside a relationship method, such as
+    # `return this.hasMany(Comment).where('approved', True)`, are remembered so eager
+    # loads and has()/whereHas()/withCount() apply them too.
+
+    def _remember(this, name: str, arguments: tuple, keywordArguments: dict) -> None:
+        this.__dict__.setdefault("_chained", []).append((name, arguments, keywordArguments))
+
+    def applyChainedConstraints(this, query: "EloquentBuilder") -> "EloquentBuilder":
+        for name, arguments, keywordArguments in this.__dict__.get("_chained", []):
+            getattr(query, name)(*arguments, **keywordArguments)
+        return query
+
+    def _resetWheres(this) -> None:
+        query = this.query.query
+        query.wheres, query.bindings["where"] = [], []
+        this.__dict__["_wheresCleared"] = True
+
+    def existenceQueryWithConstraints(this, parentClass: type["Model"]) -> "EloquentBuilder":
+        return this.applyChainedConstraints(this.existenceQuery(parentClass))
+
+    def withDefault(this, attributes: dict | Callable | bool = True) -> "Relation":
+        """An empty model instead of None when nothing is related: this.belongsTo(User).withDefault()."""
+        this.declaration.options["default"] = attributes
+        return this
+
     # Shared machinery
 
     def eagerLoad(this, models: Collection, name: str, constraint: Callable | None, nested: dict) -> None:
         this.addEagerConstraints(models)
+        if this.__dict__.get("_wheresCleared"):
+            this.applyChainedConstraints(this.query)
         if constraint is not None:
             constraint(this.query)
         if nested:
@@ -160,7 +268,10 @@ class Relation:
 
         def forward(*arguments: Any, **keywordArguments: Any) -> Any:
             result = target(*arguments, **keywordArguments)
-            return this if result is this.query else result
+            if result is this.query:
+                this._remember(name, arguments, keywordArguments)
+                return this
+            return result
         return forward
 
     def __repr__(this) -> str:
@@ -189,8 +300,7 @@ class HasOneOrMany(Relation):
             this.query.whereNotNull(this.relatedClass.qualifyColumn(this.foreignKey()))
 
     def addEagerConstraints(this, models: Collection) -> None:
-        this.query.query.wheres = []
-        this.query.query.bindings["where"] = []
+        this._resetWheres()
         this.query.whereIn(this.relatedClass.qualifyColumn(this.foreignKey()), _keysOf(models, this.localKey()))
 
     def existenceQuery(this, parentClass: type["Model"]) -> "EloquentBuilder":
@@ -277,6 +387,20 @@ class HasOneRelation(HasOneOrMany):
                f"{this._ofManyExtraSql(grammar)}{this._ofManySoftDeleteSql(grammar)})")
         this.query.query.whereRaw(sql, this._ofManyExtraBindings())
 
+    def latestOfMany(this, column: str = "id") -> "HasOneRelation":
+        return this.ofMany(column, "max")
+
+    def oldestOfMany(this, column: str = "id") -> "HasOneRelation":
+        return this.ofMany(column, "min")
+
+    def ofMany(this, column: str = "id", aggregate: str = "max") -> "HasOneRelation":
+        """this.hasOne(Order).ofMany('price', 'max'): one row picked out of many, in SQL."""
+        if aggregate.lower() not in ("max", "min"):
+            raise ValueError("ofMany() takes the aggregate 'max' or 'min'.")
+        this.declaration.options["ofMany"] = (column, aggregate.lower())
+        this._constrainOfMany()
+        return this
+
     def _ofManyExtraSql(this, grammar: Any) -> str:
         return ""
 
@@ -319,8 +443,7 @@ class BelongsToRelation(Relation):
             this.query.where(this.relatedClass.qualifyColumn(this.ownerKey()), "=", this.parent.getAttribute(this.foreignKey()))
 
     def addEagerConstraints(this, models: Collection) -> None:
-        this.query.query.wheres = []
-        this.query.query.bindings["where"] = []
+        this._resetWheres()
         this.query.whereIn(this.relatedClass.qualifyColumn(this.ownerKey()), _keysOf(models, this.foreignKey()))
 
     def existenceQuery(this, parentClass: type["Model"]) -> "EloquentBuilder":
@@ -401,6 +524,24 @@ class BelongsToManyRelation(Relation):
             columns += ["created_at", "updated_at"]
         return list(dict.fromkeys(columns))
 
+    def withPivot(this, *columns: str) -> "BelongsToManyRelation":
+        """this.belongsToMany(Role).withPivot('expires_at'): read these pivot columns too."""
+        this.declaration.pivotColumns += list(columns)
+        this._selectWithPivot()
+        return this
+
+    def withTimestamps(this) -> "BelongsToManyRelation":
+        this.declaration.pivotTimestamps = True
+        this._selectWithPivot()
+        return this
+
+    def wherePivot(this, column: str, operator: Any = None, value: Any = None) -> "BelongsToManyRelation":
+        """this.belongsToMany(Role).wherePivot('active', True): a condition on the pivot table."""
+        arguments = (f"{this.table()}.{column}", operator) if value is None else (f"{this.table()}.{column}", operator, value)
+        this.query.where(*arguments)
+        this._remember("where", arguments, {})
+        return this
+
     def _selectWithPivot(this) -> None:
         relatedTable = this.relatedClass.getTable()
         pivotTable = this.table()
@@ -413,8 +554,7 @@ class BelongsToManyRelation(Relation):
             this.query.where(f"{this.table()}.{this.foreignPivotKey()}", "=", this.parent.getAttribute(this.parentKey()))
 
     def addEagerConstraints(this, models: Collection) -> None:
-        this.query.query.wheres = []
-        this.query.query.bindings["where"] = []
+        this._resetWheres()
         this.query.whereIn(f"{this.table()}.{this.foreignPivotKey()}", _keysOf(models, this.parentKey()))
 
     def existenceQuery(this, parentClass: type["Model"]) -> "EloquentBuilder":
@@ -440,6 +580,8 @@ class BelongsToManyRelation(Relation):
 
     def eagerLoad(this, models: Collection, name: str, constraint: Callable | None, nested: dict) -> None:
         this.addEagerConstraints(models)
+        if this.__dict__.get("_wheresCleared"):
+            this.applyChainedConstraints(this.query)
         if constraint is not None:
             constraint(this.query)
         if nested:
@@ -624,6 +766,8 @@ class HasManyThroughRelation(Relation):
 
     def eagerLoad(this, models: Collection, name: str, constraint: Callable | None, nested: dict) -> None:
         this.addEagerConstraints(models)
+        if this.__dict__.get("_wheresCleared"):
+            this.applyChainedConstraints(this.query)
         if constraint is not None:
             constraint(this.query)
         if nested:

@@ -19,8 +19,12 @@ loads the relationship. Static calls like `Post.where(...)` start a query.
 
 from __future__ import annotations
 
+import ast
 import datetime
+import inspect
 import json
+import sys
+import textwrap
 from typing import Any, Callable, ClassVar, Iterable
 
 from venomorm.casts import castFromDatabase, castToDatabase, now
@@ -28,7 +32,23 @@ from venomorm.collection import Collection
 from venomorm.connection import DB, Connection
 from venomorm.eloquent import EloquentBuilder
 from venomorm.exceptions import MassAssignmentException, ModelNotFound
-from venomorm.relations import Relation, RelationDeclaration
+from venomorm.relations import (
+    BelongsTo,
+    BelongsToMany,
+    HasMany,
+    HasManyThrough,
+    HasOne,
+    HasOneThrough,
+    MorphedByMany,
+    MorphMany,
+    MorphOne,
+    MorphTo,
+    MorphToMany,
+    Relation,
+    RelationDeclaration,
+    RelationMethod,
+    currentRelation,
+)
 from venomorm.support import plural, snake
 
 EVENTS = ("retrieved", "creating", "created", "updating", "updated", "saving", "saved", "deleting", "deleted",
@@ -112,6 +132,9 @@ class ModelMeta(type):
         cls = super().__new__(metaclass, name, bases, namespace, **keywordArguments)
         if name != "Model":
             ModelMeta.registry[name] = cls
+            for attributeName, value in list(namespace.items()):
+                if inspect.isfunction(value) and _isRelationshipMethod(value):
+                    setattr(cls, attributeName, RelationMethod(value, attributeName))
         cls._relationDeclarations = {
             attributeName: attribute for attributeName, attribute in _allClassAttributes(cls).items()
             if isinstance(attribute, RelationDeclaration)
@@ -139,6 +162,62 @@ class ModelMeta(type):
         if target is None:
             raise AttributeError(f"type object '{cls.__name__}' has no attribute '{name}'")
         return target
+
+
+# The Model methods that start a relationship, and the builder methods that end a query
+# instead of refining it (a method returning this.hasMany(X).count() is not a relationship).
+_RELATIONSHIP_BUILDERS = {
+    "hasOne", "hasMany", "belongsTo", "belongsToMany", "hasOneThrough", "hasManyThrough",
+    "morphOne", "morphMany", "morphTo", "morphToMany", "morphedByMany",
+}
+_QUERY_ENDINGS = {
+    "get", "first", "firstOrFail", "firstWhere", "find", "findOrFail", "findMany", "count", "exists",
+    "doesntExist", "sum", "avg", "average", "min", "max", "pluck", "value", "paginate", "simplePaginate",
+    "all", "toArray", "toDict", "toSql", "create", "createMany", "make", "save", "saveMany", "delete",
+    "update", "attach", "detach", "sync", "toggle", "chunk", "each", "cursor", "lazy", "getResults",
+}
+
+
+def _isRelationshipMethod(function: Callable[..., Any]) -> bool:
+    """True for a method that returns a relationship, as Laravel writes them:
+    `def comments(this): return this.hasMany(Comment)`, with optional where() and the like after it."""
+    if function.__name__.startswith("_") or function.__name__.startswith("scope"):
+        return False
+    if not _RELATIONSHIP_BUILDERS & set(function.__code__.co_names):
+        return False
+    try:
+        parameters = list(inspect.signature(function).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    if not parameters or any(parameter.default is inspect.Parameter.empty
+                             and parameter.kind in (parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD)
+                             for parameter in parameters[1:]):
+        return False
+    try:
+        tree = ast.parse(textwrap.dedent(inspect.getsource(function)))
+    except (OSError, TypeError, SyntaxError):
+        # No source to read (a model typed into tinker): the builder name is enough
+        return True
+    definition = next((node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))), None)
+    if definition is None or not definition.args.args:
+        return False
+    receiver = definition.args.args[0].arg
+    return any(isinstance(node, ast.Return) and _returnsRelationship(node.value, receiver) for node in ast.walk(definition))
+
+
+def _returnsRelationship(node: Any, receiver: str) -> bool:
+    chained: list[str] = []
+    while isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+        base = node.func.value
+        if isinstance(base, ast.Name) and base.id == receiver and node.func.attr in _RELATIONSHIP_BUILDERS:
+            return not _QUERY_ENDINGS & set(chained)
+        chained.append(node.func.attr)
+        node = base
+    return False
+
+
+def _given(**options: Any) -> dict[str, Any]:
+    return {key: value for key, value in options.items() if value is not None}
 
 
 def _allClassAttributes(cls: type) -> dict[str, Any]:
@@ -169,6 +248,8 @@ class Model(metaclass=ModelMeta):
     attributesDefault: ClassVar[dict[str, Any]] = {}
     alwaysLoad: ClassVar[list[str]] = []
     perPage: ClassVar[int] = 15
+    _unguarded: ClassVar[bool] = False
+    _preventsDiscarding: ClassVar[bool] = False
 
     _relationDeclarations: ClassVar[dict[str, RelationDeclaration]]
     _scopeDeclarations: ClassVar[dict[str, Scope]]
@@ -443,13 +524,43 @@ class Model(metaclass=ModelMeta):
                 if this.isFillable(key):
                     this.setAttribute(key, value)
             return this
+        # As in Laravel: a key that is not fillable is left out. Only a model with nothing
+        # fillable at all says so, or every model after preventSilentlyDiscardingAttributes().
         totallyGuarded = this.isTotallyGuarded()
         for key, value in attributes.items():
             if this.isFillable(key):
                 this.setAttribute(key, value)
-            elif totallyGuarded or key in this.guarded:
+            elif totallyGuarded or Model._preventsDiscarding:
                 raise MassAssignmentException(type(this).__name__, key)
         return this
+
+    @staticmethod
+    def unguard(state: bool = True) -> None:
+        """Model.unguard(): every key can be mass assigned, as Laravel's Model::unguard()."""
+        Model._unguarded = state
+
+    @staticmethod
+    def reguard() -> None:
+        Model._unguarded = False
+
+    @staticmethod
+    def isUnguarded() -> bool:
+        return Model._unguarded
+
+    @staticmethod
+    def unguarded(callback: Callable[[], Any]) -> Any:
+        """Model.unguarded(lambda: User.create({...})): mass assignment is open while it runs."""
+        previous = Model._unguarded
+        Model._unguarded = True
+        try:
+            return callback()
+        finally:
+            Model._unguarded = previous
+
+    @staticmethod
+    def preventSilentlyDiscardingAttributes(value: bool = True) -> None:
+        """Raise MassAssignmentException for a key fill() would otherwise leave out."""
+        Model._preventsDiscarding = value
 
     def forceFill(this, attributes: dict[str, Any]) -> "Model":
         for key, value in attributes.items():
@@ -457,6 +568,8 @@ class Model(metaclass=ModelMeta):
         return this
 
     def isFillable(this, key: str) -> bool:
+        if Model._unguarded:
+            return True
         if type(this).usesTableColumns():
             return key in type(this).columns() and key not in type(this).protectedColumns()
         if key in this.fillable:
@@ -468,7 +581,7 @@ class Model(metaclass=ModelMeta):
         return key not in this.guarded
 
     def isTotallyGuarded(this) -> bool:
-        return not this.fillable and this.guarded == ["*"] and not type(this).usesTableColumns()
+        return not Model._unguarded and not this.fillable and this.guarded == ["*"] and not type(this).usesTableColumns()
 
     # Columns from the migration ---------------------------------------------
 
@@ -723,6 +836,88 @@ class Model(metaclass=ModelMeta):
 
     def isNot(this, other: Any) -> bool:
         return not this.is_(other)
+
+    # Relationships as methods, named and ordered as Laravel's ----------------------
+
+    def hasOne(this, related: Any, foreignKey: str | None = None, localKey: str | None = None) -> Any:
+        """def profile(this): return this.hasOne(Profile)"""
+        return this._relationship(HasOne(related, **_given(foreignKey=foreignKey, localKey=localKey)))
+
+    def hasMany(this, related: Any, foreignKey: str | None = None, localKey: str | None = None) -> Any:
+        """def comments(this): return this.hasMany(Comment)"""
+        return this._relationship(HasMany(related, **_given(foreignKey=foreignKey, localKey=localKey)))
+
+    def belongsTo(this, related: Any, foreignKey: str | None = None, ownerKey: str | None = None,
+                  relation: str | None = None) -> Any:
+        """def author(this): return this.belongsTo(User, 'user_id'). Without a foreign key it is the
+        method's name plus _id, as in Laravel: def user(this) uses user_id."""
+        return this._relationship(BelongsTo(related, **_given(foreignKey=foreignKey, ownerKey=ownerKey)), relation)
+
+    def belongsToMany(this, related: Any, table: str | None = None, foreignPivotKey: str | None = None,
+                      relatedPivotKey: str | None = None, parentKey: str | None = None, relatedKey: str | None = None,
+                      relation: str | None = None) -> Any:
+        """def roles(this): return this.belongsToMany(Role).withPivot('expires_at').withTimestamps()"""
+        options = _given(table=table, foreignPivotKey=foreignPivotKey, relatedPivotKey=relatedPivotKey,
+                         parentKey=parentKey, relatedKey=relatedKey)
+        return this._relationship(BelongsToMany(related, **options), relation)
+
+    def hasManyThrough(this, related: Any, through: Any, firstKey: str | None = None, secondKey: str | None = None,
+                       localKey: str | None = None, secondLocalKey: str | None = None) -> Any:
+        """def deployments(this): return this.hasManyThrough(Deployment, Environment)"""
+        options = _given(firstKey=firstKey, secondKey=secondKey, localKey=localKey, secondLocalKey=secondLocalKey)
+        return this._relationship(HasManyThrough(related, through, **options))
+
+    def hasOneThrough(this, related: Any, through: Any, firstKey: str | None = None, secondKey: str | None = None,
+                      localKey: str | None = None, secondLocalKey: str | None = None) -> Any:
+        options = _given(firstKey=firstKey, secondKey=secondKey, localKey=localKey, secondLocalKey=secondLocalKey)
+        return this._relationship(HasOneThrough(related, through, **options))
+
+    def morphOne(this, related: Any, name: str, type: str | None = None, id: str | None = None,
+                 localKey: str | None = None) -> Any:
+        """def image(this): return this.morphOne(Image, 'imageable')"""
+        return this._relationship(MorphOne(related, name, **_given(type=type, id=id, localKey=localKey)))
+
+    def morphMany(this, related: Any, name: str, type: str | None = None, id: str | None = None,
+                  localKey: str | None = None) -> Any:
+        """def comments(this): return this.morphMany(Comment, 'commentable')"""
+        return this._relationship(MorphMany(related, name, **_given(type=type, id=id, localKey=localKey)))
+
+    def morphTo(this, name: str | None = None, type: str | None = None, id: str | None = None,
+                ownerKey: str | None = None) -> Any:
+        """def commentable(this): return this.morphTo(). The columns are the method's name plus
+        _type and _id, as in Laravel."""
+        return this._relationship(MorphTo(name, **_given(type=type, id=id, ownerKey=ownerKey)))
+
+    def morphToMany(this, related: Any, name: str, table: str | None = None, foreignPivotKey: str | None = None,
+                    relatedPivotKey: str | None = None, parentKey: str | None = None, relatedKey: str | None = None,
+                    relation: str | None = None, inverse: bool = False) -> Any:
+        """def tags(this): return this.morphToMany(Tag, 'taggable')"""
+        options = _given(table=table, foreignPivotKey=foreignPivotKey, relatedPivotKey=relatedPivotKey,
+                         parentKey=parentKey, relatedKey=relatedKey)
+        if inverse:
+            return this._relationship(MorphedByMany(related, name, **options), relation)
+        return this._relationship(MorphToMany(related, name, **options), relation)
+
+    def morphedByMany(this, related: Any, name: str, table: str | None = None, foreignPivotKey: str | None = None,
+                      relatedPivotKey: str | None = None, parentKey: str | None = None, relatedKey: str | None = None,
+                      relation: str | None = None) -> Any:
+        """def posts(this): return this.morphedByMany(Post, 'taggable'), on the Tag."""
+        options = _given(table=table, foreignPivotKey=foreignPivotKey, relatedPivotKey=relatedPivotKey,
+                         parentKey=parentKey, relatedKey=relatedKey)
+        return this._relationship(MorphedByMany(related, name, **options), relation)
+
+    def _relationship(this, declaration: RelationDeclaration, name: str | None = None) -> Relation:
+        """Bind a declaration made inside a relationship method. Its name is the method's name, as
+        Laravel guesses it; for eager loading and has() it is bound without a parent row."""
+        running = currentRelation()
+        if running is not None:
+            declaration.name = name or running[0]
+            parent = None if running[1] else this
+        else:
+            # Called from an ordinary method: name it after that method, bound to this row
+            declaration.name = name or sys._getframe(2).f_code.co_name
+            parent = this
+        return declaration.bind(parent, type(this))
 
     # Relationships -----------------------------------------------------------
 

@@ -12,7 +12,6 @@ from urllib.parse import urlencode
 
 from venomorm.collection import Collection
 
-
 _pageResolver: Callable[[str], Any] | None = None
 _pathResolver: Callable[[], str] | None = None
 _queryStringResolver: Callable[[], dict[str, Any]] | None = None
@@ -155,7 +154,9 @@ class Paginator:
         return this.toDict()
 
     def toResponse(this):
-        from starlette.responses import JSONResponse  # Venom installs starlette; standalone users never hit this.
+        from starlette.responses import (
+            JSONResponse,  # Venom installs starlette; standalone users never hit this.
+        )
 
         return JSONResponse(this.toDict())
 

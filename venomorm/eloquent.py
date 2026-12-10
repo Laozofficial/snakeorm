@@ -15,6 +15,7 @@ from venomorm.collection import Collection
 from venomorm.exceptions import ModelNotFound, RelationNotFound
 from venomorm.pagination import LengthAwarePaginator, Paginator
 from venomorm.query.builder import Builder
+from venomorm.support import snake
 
 if TYPE_CHECKING:
     from venomorm.model import Model
@@ -126,11 +127,11 @@ class EloquentBuilder:
                 if " as " in name:
                     name, alias = [part.strip() for part in name.split(" as ")]
                 else:
-                    alias = f"{name}_count"
+                    alias = f"{snake(name)}_count"  # as Laravel names it: thickVolumes -> thick_volumes_count
                 relationObject = this.modelClass._relationFor(name)
                 if relationObject is None:
                     raise RelationNotFound(this.modelClass.__name__, name)
-                related = relationObject.existenceQuery(this.modelClass)
+                related = relationObject.existenceQueryWithConstraints(this.modelClass)
                 related._applyGlobalScopes()
                 subquery = related.query
                 subquery.columns = [Expression("count(*)")]
@@ -147,7 +148,7 @@ class EloquentBuilder:
         relationObject = this.modelClass._relationFor(relation)
         if relationObject is None:
             raise RelationNotFound(this.modelClass.__name__, relation)
-        subquery = relationObject.existenceQuery(this.modelClass)
+        subquery = relationObject.existenceQueryWithConstraints(this.modelClass)
         if callback is not None:
             callback(subquery)
         subquery._applyGlobalScopes()

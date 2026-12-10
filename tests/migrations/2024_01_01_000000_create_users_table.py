@@ -1,5 +1,6 @@
 from venomorm.migrations import Migration
-from venomorm.schema import id, string, timestamps, rememberToken
+from venomorm.schema import id, rememberToken, string, timestamps
+
 
 class CreateUsersTable(Migration):
     create = 'users'
