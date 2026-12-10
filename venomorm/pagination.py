@@ -458,7 +458,9 @@ class CursorPaginator:
         return this.toDict()
 
     def toJson(this, **options: Any) -> str:
-        return json.dumps(this.toDict(), default=str, **options)
+        from venomorm.casts import _jsonDefault
+
+        return json.dumps(this.toDict(), default=_jsonDefault, **options)
 
     def toResponse(this):
         from starlette.responses import JSONResponse

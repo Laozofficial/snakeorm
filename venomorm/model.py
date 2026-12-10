@@ -28,7 +28,7 @@ import sys
 import textwrap
 from typing import Any, Callable, ClassVar, Iterable, TypeVar
 
-from venomorm.casts import cachesObject, castFromDatabase, castToDatabase, now, resolveCaster
+from venomorm.casts import _jsonDefault, cachesObject, castFromDatabase, castToDatabase, now, resolveCaster
 from venomorm.collection import Collection
 from venomorm.connection import DB, Connection
 from venomorm.eloquent import EloquentBuilder
@@ -1341,7 +1341,7 @@ class Model(metaclass=ModelMeta):
         return this.toDict()
 
     def toJson(this, **options: Any) -> str:
-        return json.dumps(this.toDict(), default=str, **options)
+        return json.dumps(this.toDict(), default=_jsonDefault, **options)
 
     def only(this, *keys: str) -> dict[str, Any]:
         return {key: this.getAttribute(key) for key in keys}
