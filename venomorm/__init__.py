@@ -2,12 +2,22 @@
 
 from venomorm.casts import useDateClass, useNow
 from venomorm.collection import Collection
-from venomorm.connection import DB, Connection, DatabaseManager, Expression
+from venomorm.connection import DB, Connection, DatabaseManager, Expression, QueryExecuted
 from venomorm.eloquent import EloquentBuilder
-from venomorm.exceptions import MassAssignmentException, ModelNotFound, QueryException, RelationNotFound
+from venomorm.exceptions import (
+    LazyLoadingViolationException,
+    MassAssignmentException,
+    MissingAttributeException,
+    ModelNotFound,
+    MultipleRecordsFoundException,
+    QueryException,
+    RecordsNotFoundException,
+    RelationNotFound,
+)
 from venomorm.factories import CrossJoinSequence, Factory, HasFactory, Sequence, fake
 from venomorm.migrations import Migration, Migrator
 from venomorm.model import Attribute, Model, RelatedCollection, Scope, SoftDeletes
+from venomorm.prunable import MassPrunable, Prunable
 from venomorm.pagination import LengthAwarePaginator, Paginator
 from venomorm.query.builder import Builder
 from venomorm.relations import (
@@ -33,7 +43,7 @@ __version__ = "0.0.5"
 __all__ = [
     "Attribute", "BelongsTo", "BelongsToMany", "Builder", "Collection", "Connection", "CrossJoinSequence", "DB",
     "DatabaseManager", "EloquentBuilder", "Expression", "Factory", "HasFactory", "HasMany", "HasManyThrough", "HasOne", "HasOneThrough",
-    "LengthAwarePaginator", "MassAssignmentException", "Blueprint", "Migration", "Migrator", "Model",
+    "LazyLoadingViolationException", "LengthAwarePaginator", "MassAssignmentException", "MassPrunable", "MissingAttributeException", "MultipleRecordsFoundException", "Prunable", "QueryExecuted", "RecordsNotFoundException", "Blueprint", "Migration", "Migrator", "Model",
     "ModelNotFound", "MorphedByMany", "MorphMany", "MorphOne", "MorphTo", "MorphToMany", "Paginator", "Pivot",
     "QueryException", "RelatedCollection", "Relation", "RelationNotFound", "Schema", "Scope", "Seeder", "Sequence", "SoftDeletes",
     "fake", "useDateClass",
