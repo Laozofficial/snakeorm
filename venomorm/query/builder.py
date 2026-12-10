@@ -9,12 +9,15 @@ The builder only collects parts. The grammar writes the SQL; the connection runs
 from __future__ import annotations
 
 import copy
-import math
+import datetime
+import decimal
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 
-from venomorm.collection import Collection
-from venomorm.exceptions import QueryException
-from venomorm.pagination import LengthAwarePaginator, Paginator
+from venomorm.casts import now as currentTime
+from venomorm.collection import Collection, _get
+from venomorm.exceptions import MultipleRecordsFoundException, QueryException, RecordsNotFoundException
+from venomorm.lazy import LazyCollection, adaptCallback
+from venomorm.pagination import Cursor, CursorPaginator, LengthAwarePaginator, Paginator
 
 if TYPE_CHECKING:
     from venomorm.connection import Connection
@@ -27,12 +30,13 @@ OPERATORS = {
 
 
 class JoinClause:
-    def __init__(this, parentQuery: "Builder", joinType: str, table: str) -> None:
+    def __init__(this, parentQuery: "Builder", joinType: str, table: Any) -> None:
         this.type = joinType
         this.table = table
         this.wheres: list[dict[str, Any]] = []
         this.bindings: list[Any] = []
         this.grammar = parentQuery.grammar
+        this.lateral = False
 
     def on(this, first: str, operator: str | None = None, second: str | None = None, boolean: str = "and") -> "JoinClause":
         if callable(first):
@@ -89,18 +93,60 @@ class Builder:
         this.unionOrders: list[dict[str, Any]] = []
         this.lock: Any = None
         this.rowProcessor: Callable[[list[dict]], Any] | None = None
+        this.beforeQueryCallbacks: list[Callable[["Builder"], Any]] = []
+
+    # Before-query callbacks --------------------------------------------------
+
+    def beforeQuery(this, callback: Callable[["Builder"], Any]) -> "Builder":
+        """Run `callback(query)` just before the query is compiled or run, once. Global scopes use this
+        so they apply to every terminal method, including the ones forwarded from a model query."""
+        this.beforeQueryCallbacks.append(callback)
+        return this
+
+    def applyBeforeQueryCallbacks(this) -> None:
+        # the list is emptied first, so a callback that compiles the query cannot run itself again
+        callbacks, this.beforeQueryCallbacks = this.beforeQueryCallbacks, []
+        for callback in callbacks:
+            callback(this)
 
     # Select --------------------------------------------------------------
 
     def select(this, *columns: Any) -> "Builder":
-        this.columns = list(_flatten(columns)) or ["*"]
+        this.columns = []
         this.bindings["select"] = []
+        this._addColumns(columns, keepTableColumns=False)
+        if not this.columns:
+            this.columns = ["*"]
         return this
 
     def addSelect(this, *columns: Any) -> "Builder":
         if not this.columns or this.columns == ["*"]:
             this.columns = []
-        this.columns += list(_flatten(columns))
+        this._addColumns(columns, keepTableColumns=True)
+        return this
+
+    def _addColumns(this, columns: Iterable[Any], keepTableColumns: bool) -> None:
+        """Plain names are added as they are; a dict maps an alias to a subquery or a column.
+        addSelect() of a subquery onto an empty select keeps the table's columns, as in Laravel."""
+        for column in _flatten(columns):
+            if isinstance(column, dict):
+                for alias, value in column.items():
+                    if _isQueryable(value) or callable(value):
+                        if keepTableColumns and not this.columns and isinstance(this.fromTable, str):
+                            this.columns.append(f"{_aliasOf(this.fromTable) if ' as ' in this.fromTable.lower() else this.fromTable}.*")
+                        this.selectSub(value, alias)
+                    else:
+                        this.columns.append(f"{value} as {alias}")
+            else:
+                this.columns.append(column)
+
+    def selectSub(this, query: Any, alias: str) -> "Builder":
+        """Select a subquery's single value under an alias: selectSub(DB.table('posts').selectRaw('count(*)'), 'posts')."""
+        from venomorm.connection import Expression
+
+        sql, bindings = this._createSub(query)
+        this.columns.append(Expression(f"({sql}) as {this.grammar.wrapValue(alias)}"))
+        this.bindings["select"] += bindings
         return this
 
     def selectRaw(this, expression: str, bindings: Iterable[Any] = ()) -> "Builder":
@@ -114,17 +160,48 @@ class Builder:
         this.isDistinct = value
         return this
 
-    def from_(this, table: Any) -> "Builder":
-        """Laravel's from(); `from` is a Python keyword."""
-        this.fromTable = table
+    def from_(this, table: Any, alias: str | None = None) -> "Builder":
+        """Laravel's from(); `from` is a Python keyword. A subquery needs an alias, as fromSub."""
+        if _isQueryable(table) or (callable(table) and alias is not None):
+            return this.fromSub(table, alias or "sub")
+        this.fromTable = table if alias is None else f"{table} as {alias}"
         return this
 
     def table(this, table: Any) -> "Builder":
         return this.from_(table)
 
+    def fromSub(this, query: Any, alias: str) -> "Builder":
+        """Select from a subquery: fromSub(DB.table('orders').selectRaw('user_id, sum(total) as spent').groupBy('user_id'), 'totals')."""
+        from venomorm.connection import Expression
+
+        sql, bindings = this._createSub(query)
+        this.fromTable = Expression(f"({sql}) as {this.grammar.wrapTable(alias)}")
+        this.bindings["from"] = list(bindings)
+        return this
+
+    def fromRaw(this, expression: str, bindings: Iterable[Any] = ()) -> "Builder":
+        from venomorm.connection import Expression
+
+        this.fromTable = Expression(expression)
+        this.bindings["from"] = list(bindings)
+        return this
+
+    def _createSub(this, query: Any) -> tuple[str, list[Any]]:
+        """SQL and bindings of a subquery given as a builder, a callback that fills one, or raw SQL."""
+        if _isQueryable(query):
+            return query.toSql(), list(query.getBindings())
+        if callable(query):
+            subquery = this.forSubQuery()
+            query(subquery)
+            return subquery.toSql(), list(subquery.getBindings())
+        return str(query), []
+
+    def forSubQuery(this) -> "Builder":
+        return this.newQuery()
+
     # Joins ---------------------------------------------------------------
 
-    def join(this, table: str, first: Any, operator: str | None = None, second: str | None = None,
+    def join(this, table: Any, first: Any, operator: str | None = None, second: str | None = None,
              joinType: str = "inner") -> "Builder":
         clause = JoinClause(this, joinType, table)
         if callable(first):
@@ -135,15 +212,44 @@ class Builder:
         this.bindings["join"] += clause.bindings
         return this
 
-    def leftJoin(this, table: str, first: Any, operator: str | None = None, second: str | None = None) -> "Builder":
+    def leftJoin(this, table: Any, first: Any, operator: str | None = None, second: str | None = None) -> "Builder":
         return this.join(table, first, operator, second, "left")
 
-    def rightJoin(this, table: str, first: Any, operator: str | None = None, second: str | None = None) -> "Builder":
+    def rightJoin(this, table: Any, first: Any, operator: str | None = None, second: str | None = None) -> "Builder":
         return this.join(table, first, operator, second, "right")
 
     def crossJoin(this, table: str) -> "Builder":
         this.joins.append(JoinClause(this, "cross", table))
         return this
+
+    def joinSub(this, query: Any, alias: str, first: Any, operator: str | None = None, second: str | None = None,
+                joinType: str = "inner") -> "Builder":
+        """Join a subquery under an alias, with the same on() conditions as join()."""
+        from venomorm.connection import Expression
+
+        sql, bindings = this._createSub(query)
+        this.bindings["join"] += bindings
+        return this.join(Expression(f"({sql}) as {this.grammar.wrapTable(alias)}"), first, operator, second, joinType)
+
+    def leftJoinSub(this, query: Any, alias: str, first: Any, operator: str | None = None, second: str | None = None) -> "Builder":
+        return this.joinSub(query, alias, first, operator, second, "left")
+
+    def rightJoinSub(this, query: Any, alias: str, first: Any, operator: str | None = None, second: str | None = None) -> "Builder":
+        return this.joinSub(query, alias, first, operator, second, "right")
+
+    def joinLateral(this, query: Any, alias: str, joinType: str = "inner") -> "Builder":
+        """A subquery that can read the outer row (MySQL 8.0.14+ and PostgreSQL; not SQLite)."""
+        from venomorm.connection import Expression
+
+        sql, bindings = this._createSub(query)
+        clause = JoinClause(this, joinType, Expression(f"({sql}) as {this.grammar.wrapTable(alias)}"))
+        clause.lateral = True
+        this.joins.append(clause)
+        this.bindings["join"] += bindings
+        return this
+
+    def leftJoinLateral(this, query: Any, alias: str) -> "Builder":
+        return this.joinLateral(query, alias, "left")
 
     # Wheres --------------------------------------------------------------
 
@@ -166,11 +272,14 @@ class Builder:
             return this.whereNull(column, boolean)
         if value is None and operator in ("!=", "<>", "is not"):
             return this.whereNotNull(column, boolean)
-        if callable(value):
-            subquery = this.newQuery()
-            value(subquery)
-            this.wheres.append({"type": "Raw", "sql": f"{this.grammar.wrap(column)} {operator} ({subquery.toSql()})", "boolean": boolean})
-            this.bindings["where"] += subquery.getBindings()
+        if _isQueryable(value) or callable(value):
+            sql, bindings = this._createSub(value)
+            this.wheres.append({"type": "Raw", "sql": f"{this.grammar.wrap(column)} {operator} ({sql})", "boolean": boolean})
+            this.bindings["where"] += bindings
+            return this
+        if isinstance(column, str) and "->" in column and isinstance(value, bool):
+            # JSON booleans compare as JSON literals, as Laravel does, so nothing is bound
+            this.wheres.append({"type": "JsonBoolean", "column": column, "operator": str(operator), "value": value, "boolean": boolean})
             return this
         this.wheres.append({"type": "Basic", "column": column, "operator": str(operator), "value": value, "boolean": boolean})
         this._addBinding(value)
@@ -180,25 +289,35 @@ class Builder:
         return this.where(column, operator, value, "or")
 
     def whereNot(this, column: Any, operator: Any = None, value: Any = None, boolean: str = "and") -> "Builder":
+        """`not (...)` around a callback's conditions, or around one where()."""
         nested = this.forNestedWhere()
-        nested.where(column, operator, value)
-        inner = this.grammar.compileWheres(nested, nested.wheres, prefix="")
-        this.wheres.append({"type": "Raw", "sql": f"not ({inner.strip()})", "boolean": boolean})
-        this.bindings["where"] += nested.bindings["where"]
-        return this
+        if callable(column) and not _isQueryable(column):
+            column(nested)
+        else:
+            nested.where(column, operator, value)
+        return this.addNestedWhereQuery(nested, boolean, negate=True)
 
-    def whereColumn(this, first: str, operator: str | None = None, second: str | None = None, boolean: str = "and") -> "Builder":
+    def orWhereNot(this, column: Any, operator: Any = None, value: Any = None) -> "Builder":
+        return this.whereNot(column, operator, value, "or")
+
+    def whereColumn(this, first: Any, operator: str | None = None, second: str | None = None, boolean: str = "and") -> "Builder":
+        """Compare two columns. A list of [first, operator, second] lists adds each, grouped."""
+        if isinstance(first, (list, tuple)):
+            def addEach(nested: "Builder") -> None:
+                for condition in first:
+                    nested.whereColumn(*condition)
+            return this.whereNested(addEach, boolean)
         if second is None:
             operator, second = "=", operator
         this.wheres.append({"type": "Column", "first": first, "operator": operator, "second": second, "boolean": boolean})
         return this
 
-    def orWhereColumn(this, first: str, operator: str | None = None, second: str | None = None) -> "Builder":
+    def orWhereColumn(this, first: Any, operator: str | None = None, second: str | None = None) -> "Builder":
         return this.whereColumn(first, operator, second, "or")
 
     def whereIn(this, column: str, values: Any, boolean: str = "and", negate: bool = False) -> "Builder":
         whereType = "NotIn" if negate else "In"
-        if isinstance(values, Builder):
+        if _isQueryable(values):
             this.wheres.append({"type": whereType + "Sub", "column": column, "query": values, "boolean": boolean})
             this.bindings["where"] += values.getBindings()
             return this
@@ -208,7 +327,7 @@ class Builder:
             return this.whereIn(column, subquery, boolean, negate)
         values = list(values)
         this.wheres.append({"type": whereType, "column": column, "values": values, "boolean": boolean})
-        this.bindings["where"] += values
+        this.bindings["where"] += _withoutExpressions(values)
         return this
 
     def orWhereIn(this, column: str, values: Any) -> "Builder":
@@ -219,6 +338,21 @@ class Builder:
 
     def orWhereNotIn(this, column: str, values: Any) -> "Builder":
         return this.whereIn(column, values, "or", negate=True)
+
+    def whereIntegerInRaw(this, column: str, values: Iterable[Any], boolean: str = "and", negate: bool = False) -> "Builder":
+        """Integers written into the SQL instead of bound, for very long id lists. Each value goes through int()."""
+        integers = [int(value) for value in values]
+        this.wheres.append({"type": "NotInRaw" if negate else "InRaw", "column": column, "values": integers, "boolean": boolean})
+        return this
+
+    def orWhereIntegerInRaw(this, column: str, values: Iterable[Any]) -> "Builder":
+        return this.whereIntegerInRaw(column, values, "or")
+
+    def whereIntegerNotInRaw(this, column: str, values: Iterable[Any], boolean: str = "and") -> "Builder":
+        return this.whereIntegerInRaw(column, values, boolean, negate=True)
+
+    def orWhereIntegerNotInRaw(this, column: str, values: Iterable[Any]) -> "Builder":
+        return this.whereIntegerInRaw(column, values, "or", negate=True)
 
     def whereNull(this, column: str | list, boolean: str = "and", negate: bool = False) -> "Builder":
         for name in ([column] if isinstance(column, str) else column):
@@ -246,20 +380,255 @@ class Builder:
     def whereNotBetween(this, column: str, values: Iterable[Any], boolean: str = "and") -> "Builder":
         return this.whereBetween(column, values, boolean, negate=True)
 
-    def whereDate(this, column: str, operator: Any, value: Any = None, boolean: str = "and") -> "Builder":
-        if value is None:
-            operator, value = "=", operator
-        if hasattr(value, "isoformat"):
-            value = value.isoformat()[:10]
-        this.wheres.append({"type": "Date", "column": column, "operator": operator, "boolean": boolean})
-        this.bindings["where"].append(value)
+    def orWhereNotBetween(this, column: str, values: Iterable[Any]) -> "Builder":
+        return this.whereBetween(column, values, "or", negate=True)
+
+    def whereBetweenColumns(this, column: str, columns: Iterable[str], boolean: str = "and", negate: bool = False) -> "Builder":
+        """`column between first and second` where both bounds are columns of the row."""
+        low, high = list(columns)[:2]
+        this.wheres.append({"type": "BetweenColumns", "column": column, "values": [low, high], "not": negate, "boolean": boolean})
         return this
 
-    def whereLike(this, column: str, value: str, caseSensitive: bool = False, boolean: str = "and") -> "Builder":
-        this.wheres.append({"type": "Basic", "column": column, "operator": "like", "value": value, "boolean": boolean,
-                            "caseInsensitive": not caseSensitive})
-        this.bindings["where"].append(value)
+    def orWhereBetweenColumns(this, column: str, columns: Iterable[str]) -> "Builder":
+        return this.whereBetweenColumns(column, columns, "or")
+
+    def whereNotBetweenColumns(this, column: str, columns: Iterable[str], boolean: str = "and") -> "Builder":
+        return this.whereBetweenColumns(column, columns, boolean, negate=True)
+
+    def orWhereNotBetweenColumns(this, column: str, columns: Iterable[str]) -> "Builder":
+        return this.whereBetweenColumns(column, columns, "or", negate=True)
+
+    def whereValueBetween(this, value: Any, columns: Iterable[str], boolean: str = "and", negate: bool = False) -> "Builder":
+        """`? between first and second`: a given value inside a range stored on the row."""
+        low, high = list(columns)[:2]
+        this.wheres.append({"type": "ValueBetween", "value": value, "columns": [low, high], "not": negate, "boolean": boolean})
+        this._addBinding(value)
         return this
+
+    def orWhereValueBetween(this, value: Any, columns: Iterable[str]) -> "Builder":
+        return this.whereValueBetween(value, columns, "or")
+
+    def whereValueNotBetween(this, value: Any, columns: Iterable[str], boolean: str = "and") -> "Builder":
+        return this.whereValueBetween(value, columns, boolean, negate=True)
+
+    def orWhereValueNotBetween(this, value: Any, columns: Iterable[str]) -> "Builder":
+        return this.whereValueBetween(value, columns, "or", negate=True)
+
+    # Dates
+
+    def _addDateBasedWhere(this, whereType: str, column: str, operator: Any, value: Any, boolean: str) -> "Builder":
+        from venomorm.connection import Expression
+
+        if value is None and not _isOperator(operator):
+            operator, value = "=", operator
+        if not isinstance(value, Expression):
+            value = _datePart(whereType, value)
+        this.wheres.append({"type": whereType, "column": column, "operator": operator, "value": value, "boolean": boolean})
+        this._addBinding(value)
+        return this
+
+    def whereDate(this, column: str, operator: Any, value: Any = None, boolean: str = "and") -> "Builder":
+        return this._addDateBasedWhere("Date", column, operator, value, boolean)
+
+    def orWhereDate(this, column: str, operator: Any, value: Any = None) -> "Builder":
+        return this.whereDate(column, operator, value, "or")
+
+    def whereTime(this, column: str, operator: Any, value: Any = None, boolean: str = "and") -> "Builder":
+        return this._addDateBasedWhere("Time", column, operator, value, boolean)
+
+    def orWhereTime(this, column: str, operator: Any, value: Any = None) -> "Builder":
+        return this.whereTime(column, operator, value, "or")
+
+    def whereDay(this, column: str, operator: Any, value: Any = None, boolean: str = "and") -> "Builder":
+        return this._addDateBasedWhere("Day", column, operator, value, boolean)
+
+    def orWhereDay(this, column: str, operator: Any, value: Any = None) -> "Builder":
+        return this.whereDay(column, operator, value, "or")
+
+    def whereMonth(this, column: str, operator: Any, value: Any = None, boolean: str = "and") -> "Builder":
+        return this._addDateBasedWhere("Month", column, operator, value, boolean)
+
+    def orWhereMonth(this, column: str, operator: Any, value: Any = None) -> "Builder":
+        return this.whereMonth(column, operator, value, "or")
+
+    def whereYear(this, column: str, operator: Any, value: Any = None, boolean: str = "and") -> "Builder":
+        return this._addDateBasedWhere("Year", column, operator, value, boolean)
+
+    def orWhereYear(this, column: str, operator: Any, value: Any = None) -> "Builder":
+        return this.whereYear(column, operator, value, "or")
+
+    def _wherePastOrFuture(this, columns: str | list[str], operator: str, boolean: str) -> "Builder":
+        """Compared with the ORM clock (venomorm.casts.now), so frozen test time applies."""
+        moment = currentTime()
+        for column in _wrapList(columns):
+            this.where(column, operator, moment, boolean)
+        return this
+
+    def _whereTodayBeforeOrAfter(this, columns: str | list[str], operator: str, boolean: str) -> "Builder":
+        today = currentTime().date().isoformat()
+        for column in _wrapList(columns):
+            this._addDateBasedWhere("Date", column, operator, today, boolean)
+        return this
+
+    def wherePast(this, columns: str | list[str]) -> "Builder":
+        return this._wherePastOrFuture(columns, "<", "and")
+
+    def orWherePast(this, columns: str | list[str]) -> "Builder":
+        return this._wherePastOrFuture(columns, "<", "or")
+
+    def whereNowOrPast(this, columns: str | list[str]) -> "Builder":
+        return this._wherePastOrFuture(columns, "<=", "and")
+
+    def orWhereNowOrPast(this, columns: str | list[str]) -> "Builder":
+        return this._wherePastOrFuture(columns, "<=", "or")
+
+    def whereFuture(this, columns: str | list[str]) -> "Builder":
+        return this._wherePastOrFuture(columns, ">", "and")
+
+    def orWhereFuture(this, columns: str | list[str]) -> "Builder":
+        return this._wherePastOrFuture(columns, ">", "or")
+
+    def whereNowOrFuture(this, columns: str | list[str]) -> "Builder":
+        return this._wherePastOrFuture(columns, ">=", "and")
+
+    def orWhereNowOrFuture(this, columns: str | list[str]) -> "Builder":
+        return this._wherePastOrFuture(columns, ">=", "or")
+
+    def whereToday(this, columns: str | list[str], boolean: str = "and") -> "Builder":
+        return this._whereTodayBeforeOrAfter(columns, "=", boolean)
+
+    def orWhereToday(this, columns: str | list[str]) -> "Builder":
+        return this._whereTodayBeforeOrAfter(columns, "=", "or")
+
+    def whereBeforeToday(this, columns: str | list[str]) -> "Builder":
+        return this._whereTodayBeforeOrAfter(columns, "<", "and")
+
+    def orWhereBeforeToday(this, columns: str | list[str]) -> "Builder":
+        return this._whereTodayBeforeOrAfter(columns, "<", "or")
+
+    def whereAfterToday(this, columns: str | list[str]) -> "Builder":
+        return this._whereTodayBeforeOrAfter(columns, ">", "and")
+
+    def orWhereAfterToday(this, columns: str | list[str]) -> "Builder":
+        return this._whereTodayBeforeOrAfter(columns, ">", "or")
+
+    def whereTodayOrBefore(this, columns: str | list[str]) -> "Builder":
+        return this._whereTodayBeforeOrAfter(columns, "<=", "and")
+
+    def orWhereTodayOrBefore(this, columns: str | list[str]) -> "Builder":
+        return this._whereTodayBeforeOrAfter(columns, "<=", "or")
+
+    def whereTodayOrAfter(this, columns: str | list[str]) -> "Builder":
+        return this._whereTodayBeforeOrAfter(columns, ">=", "and")
+
+    def orWhereTodayOrAfter(this, columns: str | list[str]) -> "Builder":
+        return this._whereTodayBeforeOrAfter(columns, ">=", "or")
+
+    # Pattern and text search
+
+    def whereLike(this, column: str, value: str, caseSensitive: bool = False, boolean: str = "and", negate: bool = False) -> "Builder":
+        """LIKE that means the same everywhere: case insensitive by default (ILIKE on PostgreSQL),
+        case sensitive on request (LIKE BINARY on MySQL, GLOB on SQLite)."""
+        bound = this.grammar.likeBinding(value, caseSensitive)
+        this.wheres.append({"type": "Like", "column": column, "value": bound, "caseSensitive": caseSensitive,
+                            "not": negate, "boolean": boolean})
+        this._addBinding(bound)
+        return this
+
+    def orWhereLike(this, column: str, value: str, caseSensitive: bool = False) -> "Builder":
+        return this.whereLike(column, value, caseSensitive, "or")
+
+    def whereNotLike(this, column: str, value: str, caseSensitive: bool = False, boolean: str = "and") -> "Builder":
+        return this.whereLike(column, value, caseSensitive, boolean, negate=True)
+
+    def orWhereNotLike(this, column: str, value: str, caseSensitive: bool = False) -> "Builder":
+        return this.whereLike(column, value, caseSensitive, "or", negate=True)
+
+    def whereFullText(this, columns: str | list[str], value: str, options: dict | None = None, boolean: str = "and") -> "Builder":
+        """Full text search. MySQL: MATCH ... AGAINST, options {'mode': 'boolean'} or {'expanded': True}.
+        PostgreSQL: to_tsvector @@ plainto_tsquery, options {'language': 'english', 'mode': 'phrase' | 'websearch'}.
+        SQLite has no full text index here, so it falls back to `column like '%value%'` on any of the columns."""
+        columns = _wrapList(columns)
+        options = dict(options or {})
+        this.wheres.append({"type": "Fulltext", "columns": columns, "value": value, "options": options, "boolean": boolean})
+        this.bindings["where"] += this.grammar.fullTextBindings(value, columns, options)
+        return this
+
+    def orWhereFullText(this, columns: str | list[str], value: str, options: dict | None = None) -> "Builder":
+        return this.whereFullText(columns, value, options, "or")
+
+    # Several columns, one condition
+
+    def _whereColumnsGroup(this, columns: list[str], operator: Any, value: Any, joiner: str, boolean: str, negate: bool) -> "Builder":
+        if value is None and not _isOperator(operator):
+            operator, value = "=", operator
+        nested = this.forNestedWhere()
+        for column in columns:
+            nested.where(column, operator, value, joiner)
+        return this.addNestedWhereQuery(nested, boolean, negate=negate)
+
+    def whereAny(this, columns: list[str], operator: Any = None, value: Any = None, boolean: str = "and") -> "Builder":
+        """True when any of the columns matches: `(a like ? or b like ?)`."""
+        return this._whereColumnsGroup(list(columns), operator, value, "or", boolean, False)
+
+    def orWhereAny(this, columns: list[str], operator: Any = None, value: Any = None) -> "Builder":
+        return this.whereAny(columns, operator, value, "or")
+
+    def whereAll(this, columns: list[str], operator: Any = None, value: Any = None, boolean: str = "and") -> "Builder":
+        return this._whereColumnsGroup(list(columns), operator, value, "and", boolean, False)
+
+    def orWhereAll(this, columns: list[str], operator: Any = None, value: Any = None) -> "Builder":
+        return this.whereAll(columns, operator, value, "or")
+
+    def whereNone(this, columns: list[str], operator: Any = None, value: Any = None, boolean: str = "and") -> "Builder":
+        """True when none of the columns matches: `not (a = ? or b = ?)`."""
+        return this._whereColumnsGroup(list(columns), operator, value, "or", boolean, True)
+
+    def orWhereNone(this, columns: list[str], operator: Any = None, value: Any = None) -> "Builder":
+        return this.whereNone(columns, operator, value, "or")
+
+    # JSON
+
+    def whereJsonContains(this, column: str, value: Any, boolean: str = "and", negate: bool = False) -> "Builder":
+        """The JSON at `column` (a path such as 'options->languages' is fine) contains the value, or every value of a list."""
+        this.wheres.append({"type": "JsonContains", "column": column, "value": value, "not": negate, "boolean": boolean})
+        this.bindings["where"] += this.grammar.jsonContainsBindings(value)
+        return this
+
+    def orWhereJsonContains(this, column: str, value: Any) -> "Builder":
+        return this.whereJsonContains(column, value, "or")
+
+    def whereJsonDoesntContain(this, column: str, value: Any, boolean: str = "and") -> "Builder":
+        return this.whereJsonContains(column, value, boolean, negate=True)
+
+    def orWhereJsonDoesntContain(this, column: str, value: Any) -> "Builder":
+        return this.whereJsonContains(column, value, "or", negate=True)
+
+    def whereJsonContainsKey(this, column: str, boolean: str = "and", negate: bool = False) -> "Builder":
+        """The path exists: whereJsonContainsKey('options->languages') or 'options->languages[1]'."""
+        this.wheres.append({"type": "JsonContainsKey", "column": column, "not": negate, "boolean": boolean})
+        return this
+
+    def orWhereJsonContainsKey(this, column: str) -> "Builder":
+        return this.whereJsonContainsKey(column, "or")
+
+    def whereJsonDoesntContainKey(this, column: str, boolean: str = "and") -> "Builder":
+        return this.whereJsonContainsKey(column, boolean, negate=True)
+
+    def orWhereJsonDoesntContainKey(this, column: str) -> "Builder":
+        return this.whereJsonContainsKey(column, "or", negate=True)
+
+    def whereJsonLength(this, column: str, operator: Any, value: Any = None, boolean: str = "and") -> "Builder":
+        if value is None:
+            operator, value = "=", operator
+        this.wheres.append({"type": "JsonLength", "column": column, "operator": operator, "value": value, "boolean": boolean})
+        this._addBinding(value)
+        return this
+
+    def orWhereJsonLength(this, column: str, operator: Any, value: Any = None) -> "Builder":
+        return this.whereJsonLength(column, operator, value, "or")
+
+    # Raw, nested, exists
 
     def whereRaw(this, sql: str, bindings: Iterable[Any] = (), boolean: str = "and") -> "Builder":
         this.wheres.append({"type": "Raw", "sql": sql, "boolean": boolean})
@@ -279,22 +648,28 @@ class Builder:
         nested.fromTable = this.fromTable
         return nested
 
-    def addNestedWhereQuery(this, nested: "Builder", boolean: str = "and") -> "Builder":
+    def addNestedWhereQuery(this, nested: "Builder", boolean: str = "and", negate: bool = False) -> "Builder":
         if nested.wheres:
-            this.wheres.append({"type": "Nested", "query": nested, "boolean": boolean})
+            this.wheres.append({"type": "Nested", "query": nested, "boolean": boolean, "not": negate})
             this.bindings["where"] += nested.bindings["where"]
         return this
 
     def whereExists(this, callback: Callable[["Builder"], Any] | "Builder", boolean: str = "and", negate: bool = False) -> "Builder":
-        subquery = callback if isinstance(callback, Builder) else this.newQuery()
-        if not isinstance(callback, Builder):
+        subquery = callback if _isQueryable(callback) else this.newQuery()
+        if not _isQueryable(callback):
             callback(subquery)
         this.wheres.append({"type": "NotExists" if negate else "Exists", "query": subquery, "boolean": boolean})
         this.bindings["where"] += subquery.getBindings()
         return this
 
+    def orWhereExists(this, callback: Any) -> "Builder":
+        return this.whereExists(callback, "or")
+
     def whereNotExists(this, callback: Any, boolean: str = "and") -> "Builder":
         return this.whereExists(callback, boolean, negate=True)
+
+    def orWhereNotExists(this, callback: Any) -> "Builder":
+        return this.whereExists(callback, "or", negate=True)
 
     def when(this, condition: Any, callback: Callable[["Builder", Any], Any], default: Callable | None = None) -> "Builder":
         if condition:
@@ -316,11 +691,18 @@ class Builder:
         this.groups += list(_flatten(columns))
         return this
 
+    def groupByRaw(this, sql: str, bindings: Iterable[Any] = ()) -> "Builder":
+        from venomorm.connection import Expression
+
+        this.groups.append(Expression(sql))
+        this.bindings["groupBy"] += list(bindings)
+        return this
+
     def having(this, column: str, operator: Any = None, value: Any = None, boolean: str = "and") -> "Builder":
         if value is None:
             operator, value = "=", operator
         this.havings.append({"type": "Basic", "column": column, "operator": operator, "value": value, "boolean": boolean})
-        this.bindings["having"].append(value)
+        this._addHavingBinding(value)
         return this
 
     def orHaving(this, column: str, operator: Any = None, value: Any = None) -> "Builder":
@@ -331,10 +713,45 @@ class Builder:
         this.bindings["having"] += list(bindings)
         return this
 
+    def orHavingRaw(this, sql: str, bindings: Iterable[Any] = ()) -> "Builder":
+        return this.havingRaw(sql, bindings, "or")
+
+    def havingBetween(this, column: str, values: Iterable[Any], boolean: str = "and", negate: bool = False) -> "Builder":
+        low, high = list(values)[:2]
+        this.havings.append({"type": "Between", "column": column, "not": negate, "boolean": boolean})
+        this.bindings["having"] += [low, high]
+        return this
+
+    def orHavingBetween(this, column: str, values: Iterable[Any]) -> "Builder":
+        return this.havingBetween(column, values, "or")
+
+    def havingNotBetween(this, column: str, values: Iterable[Any], boolean: str = "and") -> "Builder":
+        return this.havingBetween(column, values, boolean, negate=True)
+
+    def havingNull(this, columns: str | list[str], boolean: str = "and", negate: bool = False) -> "Builder":
+        for column in _wrapList(columns):
+            this.havings.append({"type": "NotNull" if negate else "Null", "column": column, "boolean": boolean})
+        return this
+
+    def orHavingNull(this, column: str) -> "Builder":
+        return this.havingNull(column, "or")
+
+    def havingNotNull(this, columns: str | list[str], boolean: str = "and") -> "Builder":
+        return this.havingNull(columns, boolean, negate=True)
+
+    def orHavingNotNull(this, column: str) -> "Builder":
+        return this.havingNull(column, "or", negate=True)
+
     def orderBy(this, column: Any, direction: str = "asc") -> "Builder":
+        from venomorm.connection import Expression
+
         direction = direction.lower()
         if direction not in ("asc", "desc"):
             raise QueryException(f'Order direction must be "asc" or "desc", not "{direction}".')
+        if _isQueryable(column) or (callable(column) and not isinstance(column, str)):
+            sql, bindings = this._createSub(column)
+            column = Expression(f"({sql})")
+            this.bindings["order"] += bindings
         target = this.unionOrders if this.unions else this.orders
         target.append({"column": column, "direction": direction})
         return this
@@ -349,19 +766,20 @@ class Builder:
         return this
 
     def latest(this, column: str = "created_at") -> "Builder":
-        return this.orderBy(column, "desc")
+        return this.orderBy(column or "created_at", "desc")
 
     def oldest(this, column: str = "created_at") -> "Builder":
-        return this.orderBy(column, "asc")
+        return this.orderBy(column or "created_at", "asc")
 
-    def inRandomOrder(this) -> "Builder":
-        return this.orderByRaw("random()" if this.connection.driver != "mysql" else "rand()")
+    def inRandomOrder(this, seed: Any = None) -> "Builder":
+        """A seed repeats the same order on MySQL (RAND(seed)); SQLite and PostgreSQL ignore it."""
+        return this.orderByRaw(this.grammar.compileRandom(seed))
 
     def reorder(this, column: Any = None, direction: str = "asc") -> "Builder":
         this.orders = []
         this.unionOrders = []
         this.bindings["order"] = []
-        return this.orderBy(column, direction) if column else this
+        return this.orderBy(column, direction) if column is not None else this
 
     def limit(this, value: int) -> "Builder":
         if this.unions:
@@ -386,12 +804,34 @@ class Builder:
     def forPage(this, page: int, perPage: int = 15) -> "Builder":
         return this.offset((page - 1) * perPage).limit(perPage)
 
+    def forPageAfterId(this, perPage: int = 15, lastId: Any = 0, column: str = "id") -> "Builder":
+        """The next `perPage` rows after an id, ordered by that id: keyset paging."""
+        this.orders = this._withoutOrdersFor(column)
+        if lastId is not None:
+            this.where(column, ">", lastId)
+        return this.orderBy(column, "asc").limit(perPage)
+
+    def forPageBeforeId(this, perPage: int = 15, lastId: Any = 0, column: str = "id") -> "Builder":
+        this.orders = this._withoutOrdersFor(column)
+        if lastId is not None:
+            this.where(column, "<", lastId)
+        return this.orderBy(column, "desc").limit(perPage)
+
+    def _withoutOrdersFor(this, column: str) -> list[dict[str, Any]]:
+        return [order for order in this.orders if order.get("column") != column]
+
     def lockForUpdate(this) -> "Builder":
         this.lock = True
         return this
 
     def sharedLock(this) -> "Builder":
         this.lock = False
+        return this
+
+    def lockWith(this, value: Any = True) -> "Builder":
+        """Laravel's lock(): True for update, False shared, or a raw clause such as 'for update skip locked'.
+        Named lockWith because `lock` is the attribute holding the current lock."""
+        this.lock = value
         return this
 
     # Unions --------------------------------------------------------------
@@ -407,25 +847,37 @@ class Builder:
     # SQL -----------------------------------------------------------------
 
     def toSql(this) -> str:
+        this.applyBeforeQueryCallbacks()
         return this.grammar.compileSelect(this)
 
     def toRawSql(this) -> str:
-        """The SQL with bindings substituted, for debugging only. Never run this string."""
+        """The SQL with every binding inlined and quoted for this database, for logs and debugging.
+        Run the real query with its bindings; this string is for reading."""
         sql = this.toSql()
-        for value in this.getBindings():
-            shown = f"'{value}'" if isinstance(value, str) else str(value)
-            sql = sql.replace("?", shown, 1)
-        return sql
+        return this.grammar.substituteBindingsIntoRawSql(sql, this.getBindings())
 
     def getBindings(this) -> list[Any]:
+        this.applyBeforeQueryCallbacks()
         ordered = []
         for key in ("select", "from", "join", "where", "groupBy", "having", "order", "union"):
             ordered += this.bindings[key]
         return ordered
 
+    def getRawBindings(this) -> dict[str, list[Any]]:
+        return {key: list(values) for key, values in this.bindings.items()}
+
     def dump(this) -> "Builder":
         print(this.toSql(), this.getBindings())
         return this
+
+    def dumpRawSql(this) -> "Builder":
+        print(this.toRawSql())
+        return this
+
+    def explain(this) -> Collection:
+        """The database's plan for this query, one dict per row (EXPLAIN QUERY PLAN on SQLite)."""
+        sql = this.toSql()
+        return Collection(this.connection.select(this.grammar.compileExplain(sql), this.getBindings()))
 
     # Reading -------------------------------------------------------------
 
@@ -450,24 +902,48 @@ class Builder:
             raise QueryException("No record found for the query.", this.toSql(), this.getBindings())
         return result
 
+    def sole(this, *columns: Any) -> Any:
+        """The one matching record. Raises RecordsNotFoundException for none and
+        MultipleRecordsFoundException for more than one, so a broken assumption fails loudly."""
+        results = this.take(2).get(*columns)
+        if len(results) == 0:
+            raise RecordsNotFoundException()
+        if len(results) > 1:
+            raise MultipleRecordsFoundException(len(results))
+        return results[0]
+
     def find(this, id: Any, *columns: Any) -> Any:
         return this.where("id", "=", id).first(*columns)
 
     def value(this, column: str) -> Any:
-        row = this.first(column)
+        selected, key = _selectableColumn(column)
+        row = this.first(selected)
         if row is None:
             return None
-        return row[column] if isinstance(row, dict) else getattr(row, column, None)
+        return _readKey(row, key, column)
+
+    def soleValue(this, column: str) -> Any:
+        selected, key = _selectableColumn(column)
+        return _readKey(this.sole(selected), key, column)
 
     def pluck(this, column: str, key: str | None = None) -> Collection:
-        rows = this.connection.select(this.newQuery()._copyFor(this).select(*[column] + ([key] if key else [])).toSql(), this.getBindings())
-        columnName = _aliasOf(column)
-        if key is None:
+        selectedColumn, columnName = _selectableColumn(column)
+        selected = [selectedColumn]
+        keyName = None
+        if key:
+            selectedKey, keyName = _selectableColumn(key)
+            selected.append(selectedKey)
+        query = this.newQuery()._copyFor(this).select(*selected)
+        rows = this.connection.select(query.toSql(), query.getBindings())
+        if keyName is None:
             return Collection([row[columnName] for row in rows])
-        keyName = _aliasOf(key)
         return Collection({row[keyName]: row[columnName] for row in rows})
 
+    def implode(this, column: str, glue: str = "") -> str:
+        return glue.join(str(value) for value in this.pluck(column))
+
     def exists(this) -> bool:
+        this.applyBeforeQueryCallbacks()
         row = this.connection.selectOne(this.grammar.compileExists(this), this.getBindings())
         if not row:
             return False
@@ -495,6 +971,7 @@ class Builder:
         return this._aggregate("min", [column])
 
     def _aggregate(this, function: str, columns: list[str]) -> Any:
+        this.applyBeforeQueryCallbacks()
         clone = this.cloneWithout(["columns", "orders", "limitValue", "offsetValue"])
         clone.bindings["select"] = []
         clone.bindings["order"] = []
@@ -502,36 +979,221 @@ class Builder:
         row = clone.connection.selectOne(clone.toSql(), clone.getBindings())
         return None if not row else row.get("aggregate")
 
-    def chunk(this, size: int, callback: Callable[[Collection, int], Any]) -> bool:
+    # Chunking and streaming ---------------------------------------------------
+
+    def chunk(this, size: int, callback: Callable[..., Any]) -> bool:
+        """callback(results, page) per page of `size`; return False to stop. The callback may take only results."""
+        this.applyBeforeQueryCallbacks()
+        invoke = adaptCallback(callback, 2)
         page = 1
         while True:
             results = this.clone().forPage(page, size).get()
             if not results:
                 break
-            if callback(results, page) is False:
+            if invoke(results, page) is False:
                 return False
             if len(results) < size:
                 break
             page += 1
         return True
 
-    def each(this, callback: Callable[[Any, int], Any], size: int = 1000) -> bool:
+    def each(this, callback: Callable[..., Any], size: int = 1000) -> bool:
+        invoke = adaptCallback(callback, 2)
+
         def onChunk(results: Collection, page: int):
             for index, item in enumerate(results):
-                if callback(item, (page - 1) * size + index) is False:
+                if invoke(item, (page - 1) * size + index) is False:
                     return False
         return this.chunk(size, onChunk)
 
+    def chunkById(this, count: int, callback: Callable[..., Any], column: str = "id", alias: str | None = None) -> bool:
+        """Chunk by `column > last id` instead of an offset, so rows updated inside the callback
+        never shift a page. Each chunk is one query (and, for models, one eager load)."""
+        return this.orderedChunkById(count, callback, column, alias)
+
+    def chunkByIdDesc(this, count: int, callback: Callable[..., Any], column: str = "id", alias: str | None = None) -> bool:
+        return this.orderedChunkById(count, callback, column, alias, descending=True)
+
+    def orderedChunkById(this, count: int, callback: Callable[..., Any], column: str = "id", alias: str | None = None,
+                         descending: bool = False) -> bool:
+        this.applyBeforeQueryCallbacks()
+        alias = alias or _aliasOf(column)
+        invoke = adaptCallback(callback, 2)
+        lastId = None
+        page = 1
+        while True:
+            clone = this.clone()
+            if descending:
+                clone.forPageBeforeId(count, lastId, column)
+            else:
+                clone.forPageAfterId(count, lastId, column)
+            results = clone.get()
+            countResults = len(results)
+            if countResults == 0:
+                break
+            if invoke(results, page) is False:
+                return False
+            lastId = _readKey(results[-1], alias)
+            if lastId is None:
+                raise QueryException(f"The chunkById operation was aborted because the [{alias}] column is not present in the query result.")
+            page += 1
+            if countResults != count:
+                break
+        return True
+
+    def eachById(this, callback: Callable[..., Any], count: int = 1000, column: str = "id", alias: str | None = None) -> bool:
+        invoke = adaptCallback(callback, 2)
+
+        def onChunk(results: Collection, page: int):
+            for index, item in enumerate(results):
+                if invoke(item, (page - 1) * count + index) is False:
+                    return False
+        return this.chunkById(count, onChunk, column, alias)
+
+    def lazy(this, chunkSize: int = 1000) -> LazyCollection:
+        """A LazyCollection that reads `chunkSize` rows per query by offset. Needs an orderBy."""
+        if chunkSize < 1:
+            raise ValueError("The chunk size should be at least 1")
+        this.applyBeforeQueryCallbacks()
+        this._enforceOrderBy()
+        query = this.clone()
+
+        def rows():
+            page = 1
+            while True:
+                results = query.clone().forPage(page, chunkSize).get()
+                yield from results
+                if len(results) < chunkSize:
+                    return
+                page += 1
+        return LazyCollection(rows)
+
+    def lazyById(this, chunkSize: int = 1000, column: str = "id", alias: str | None = None) -> LazyCollection:
+        """A LazyCollection that pages by id, safe for updating the rows while walking them."""
+        return this._orderedLazyById(chunkSize, column, alias, False)
+
+    def lazyByIdDesc(this, chunkSize: int = 1000, column: str = "id", alias: str | None = None) -> LazyCollection:
+        return this._orderedLazyById(chunkSize, column, alias, True)
+
+    def _orderedLazyById(this, chunkSize: int, column: str, alias: str | None, descending: bool) -> LazyCollection:
+        if chunkSize < 1:
+            raise ValueError("The chunk size should be at least 1")
+        this.applyBeforeQueryCallbacks()
+        alias = alias or _aliasOf(column)
+        query = this.clone()
+
+        def rows():
+            lastId = None
+            while True:
+                clone = query.clone()
+                if descending:
+                    clone.forPageBeforeId(chunkSize, lastId, column)
+                else:
+                    clone.forPageAfterId(chunkSize, lastId, column)
+                results = clone.get()
+                yield from results
+                if len(results) < chunkSize:
+                    return
+                lastId = _readKey(results[-1], alias)
+                if lastId is None:
+                    raise QueryException(f"The lazyById operation was aborted because the [{alias}] column is not present in the query result.")
+        return LazyCollection(rows)
+
+    def cursor(this) -> LazyCollection:
+        """One query, rows read from the driver one at a time (see Connection.cursor). With a row
+        processor (model queries) each row is hydrated on its own, so nothing is eager loaded."""
+        sql = this.toSql()
+        bindings = this.getBindings()
+        connection = this.connection
+        processor = this.rowProcessor
+
+        def rows():
+            for row in connection.cursor(sql, bindings):
+                yield processor([row])[0] if processor is not None else row
+        return LazyCollection(rows)
+
+    def _enforceOrderBy(this) -> None:
+        if not this.orders and not this.unionOrders:
+            raise QueryException("You must specify an orderBy clause when using this method.")
+
+    # Pagination -----------------------------------------------------------------
+
     def paginate(this, perPage: int = 15, columns: Iterable[str] = ("*",), pageName: str = "page", page: int | None = None) -> LengthAwarePaginator:
+        this.applyBeforeQueryCallbacks()
         page = max(1, int(page or LengthAwarePaginator.resolveCurrentPage(pageName)))
         total = this.cloneWithout(["columns", "orders", "limitValue", "offsetValue"]).count()
         items = this.forPage(page, perPage).get(*this._paginationColumns(columns)) if total else Collection([])
         return LengthAwarePaginator(items, total, perPage, page, pageName)
 
     def simplePaginate(this, perPage: int = 15, columns: Iterable[str] = ("*",), pageName: str = "page", page: int | None = None) -> Paginator:
+        this.applyBeforeQueryCallbacks()
         page = max(1, int(page or Paginator.resolveCurrentPage(pageName)))
         items = this.forPage(page, perPage + 1).get(*this._paginationColumns(columns))
         return Paginator(items, perPage, page, pageName)
+
+    def cursorPaginate(this, perPage: int = 15, columns: Iterable[str] = ("*",), cursorName: str = "cursor",
+                       cursor: Cursor | str | None = None) -> CursorPaginator:
+        """Keyset pagination over the query's orderBy columns (one or several, any direction).
+        The cursor comes from the argument, or from the request through the page resolver."""
+        this.applyBeforeQueryCallbacks()
+        if not isinstance(cursor, Cursor):
+            cursor = Cursor.fromEncoded(cursor) if isinstance(cursor, str) else CursorPaginator.resolveCurrentCursor(cursorName)
+        query = this.clone()
+        orders = query._ensureOrderForCursorPagination(cursor is not None and cursor.pointsToPreviousItems())
+        if cursor is not None:
+            query._addCursorConditions(query, None, None, 0, cursor, orders)
+        query.limit(perPage + 1)
+        items = query.get(*query._paginationColumns(columns))
+        return CursorPaginator(items, perPage, cursor, cursorName, [order["column"] for order in orders],
+                               Paginator.resolveCurrentPath())
+
+    def _ensureOrderForCursorPagination(this, shouldReverse: bool) -> list[dict[str, Any]]:
+        this._enforceOrderBy()
+        if shouldReverse:
+            def reverse(order: dict) -> dict:
+                if "direction" not in order:
+                    return order
+                return {**order, "direction": "desc" if order["direction"] == "asc" else "asc"}
+            this.orders = [reverse(order) for order in this.orders]
+            this.unionOrders = [reverse(order) for order in this.unionOrders]
+        orders = this.unionOrders or this.orders
+        usable = [order for order in orders if "direction" in order and isinstance(order.get("column"), str)]
+        if not usable:
+            raise QueryException("Cursor pagination needs at least one orderBy on a named column.")
+        return usable
+
+    def _addCursorConditions(this, builder: "Builder", previousColumn: str | None, originalColumn: Any,
+                             index: int, cursor: Cursor, orders: list[dict[str, Any]]) -> None:
+        """(a > ?) or (a = ? and (b > ? or (b = ? and ...))): the rows after the cursor in the full order."""
+        if previousColumn is not None:
+            if originalColumn is None:
+                originalColumn = this._originalColumnForCursor(previousColumn)
+            builder.where(originalColumn, "=", cursor.parameter(previousColumn))
+
+        def addNext(secondBuilder: "Builder") -> None:
+            column = orders[index]["column"]
+            direction = orders[index]["direction"]
+            original = this._originalColumnForCursor(column)
+            secondBuilder.where(original, ">" if direction == "asc" else "<", cursor.parameter(column))
+            if index < len(orders) - 1:
+                secondBuilder.orWhere(lambda thirdBuilder: this._addCursorConditions(
+                    thirdBuilder, column, original, index + 1, cursor, orders))
+        builder.where(addNext)
+
+    def _originalColumnForCursor(this, parameter: str) -> Any:
+        """An ordered alias (`total` from `sum(x) as total`) is filtered by the expression behind it."""
+        from venomorm.connection import Expression
+
+        for column in this.columns:
+            text = str(column)
+            lowered = text.lower()
+            if " as " not in lowered:
+                continue
+            original = text[:lowered.rindex(" as ")].strip()
+            alias = text[lowered.rindex(" as ") + 4:].strip().strip('"`')
+            if alias == parameter or alias == parameter.rsplit(".", 1)[-1]:
+                return Expression(original) if "(" in original or isinstance(column, Expression) else original
+        return parameter
 
     def _paginationColumns(this, columns: Iterable[str]) -> tuple:
         """As in Laravel, paginate()'s columns apply only when the query selects nothing yet,
@@ -561,6 +1223,17 @@ class Builder:
         sql = this.grammar.compileInsertGetId(this, values, sequence)
         return this.connection.insertGetId(sql, _withoutExpressions(values.values()), sequence)
 
+    def insertUsing(this, columns: list[str], query: Any) -> int:
+        """INSERT INTO table (columns) SELECT ...: copy rows without bringing them into Python."""
+        this.applyBeforeQueryCallbacks()
+        sql, bindings = this._createSub(query)
+        return this.connection.update(this.grammar.compileInsertUsing(this, list(columns), sql), bindings)
+
+    def insertOrIgnoreUsing(this, columns: list[str], query: Any) -> int:
+        this.applyBeforeQueryCallbacks()
+        sql, bindings = this._createSub(query)
+        return this.connection.update(this.grammar.compileInsertOrIgnoreUsing(this, list(columns), sql), bindings)
+
     def upsert(this, values: dict | list[dict], uniqueBy: str | list[str], update: list[str] | None = None) -> int:
         rows = [values] if isinstance(values, dict) else list(values)
         if not rows:
@@ -571,8 +1244,15 @@ class Builder:
         return this.connection.update(this.grammar.compileUpsert(this, rows, uniqueBy, update), bindings)
 
     def update(this, values: dict[str, Any]) -> int:
-        sql = this.grammar.compileUpdate(this, values)
-        bindings = _withoutExpressions(values.values()) + this.bindings["join"] + this.bindings["where"]
+        """`meta->settings->theme` keys update inside a JSON column; joins are honoured on every driver."""
+        this.applyBeforeQueryCallbacks()
+        sql, bindings = this.grammar.compileUpdateWithBindings(this, values)
+        return this.connection.update(sql, bindings)
+
+    def updateFrom(this, values: dict[str, Any]) -> int:
+        """PostgreSQL's UPDATE ... FROM, with the joins as the FROM list. Other databases raise; use update() with joins."""
+        this.applyBeforeQueryCallbacks()
+        sql, bindings = this.grammar.compileUpdateFrom(this, values)
         return this.connection.update(sql, bindings)
 
     def updateOrInsert(this, attributes: dict[str, Any], values: dict[str, Any] | None = None) -> bool:
@@ -584,20 +1264,32 @@ class Builder:
         return True
 
     def increment(this, column: str, amount: int | float = 1, extra: dict | None = None) -> int:
-        from venomorm.connection import Expression
-
-        wrapped = this.grammar.wrap(column)
-        return this.update({column: Expression(f"{wrapped} + {amount}"), **(extra or {})})
+        return this.incrementEach({column: amount}, extra)
 
     def decrement(this, column: str, amount: int | float = 1, extra: dict | None = None) -> int:
+        return this.decrementEach({column: amount}, extra)
+
+    def incrementEach(this, columns: dict[str, int | float], extra: dict | None = None) -> int:
+        """Add to several columns in one UPDATE: incrementEach({'votes': 5, 'balance': 100}, {'touched': True})."""
+        return this.update({**this._stepColumns(columns, "+"), **(extra or {})})
+
+    def decrementEach(this, columns: dict[str, int | float], extra: dict | None = None) -> int:
+        return this.update({**this._stepColumns(columns, "-"), **(extra or {})})
+
+    def _stepColumns(this, columns: dict[str, Any], sign: str) -> dict[str, Any]:
         from venomorm.connection import Expression
 
-        wrapped = this.grammar.wrap(column)
-        return this.update({column: Expression(f"{wrapped} - {amount}"), **(extra or {})})
+        stepped = {}
+        for column, amount in columns.items():
+            if isinstance(amount, bool) or not isinstance(amount, (int, float, decimal.Decimal)):
+                raise QueryException(f"Non-numeric value passed as increment amount for column: '{column}'.")
+            stepped[column] = Expression(f"{this.grammar.wrap(column)} {sign} {amount}")
+        return stepped
 
     def delete(this, id: Any = None) -> int:
         if id is not None:
             this.where("id", "=", id)
+        this.applyBeforeQueryCallbacks()
         return this.connection.delete(this.grammar.compileDelete(this), this.bindings["join"] + this.bindings["where"])
 
     def truncate(this) -> None:
@@ -621,6 +1313,7 @@ class Builder:
         duplicate.orders = list(this.orders)
         duplicate.unions = list(this.unions)
         duplicate.unionOrders = list(this.unionOrders)
+        duplicate.beforeQueryCallbacks = list(this.beforeQueryCallbacks)
         return duplicate
 
     def cloneWithout(this, properties: Iterable[str]) -> "Builder":
@@ -643,6 +1336,12 @@ class Builder:
         if not isinstance(value, Expression):
             this.bindings["where"].append(value)
 
+    def _addHavingBinding(this, value: Any) -> None:
+        from venomorm.connection import Expression
+
+        if not isinstance(value, Expression):
+            this.bindings["having"].append(value)
+
     def __repr__(this) -> str:
         return f"<Builder {this.toSql()} {this.getBindings()}>"
 
@@ -658,6 +1357,13 @@ def _isOperator(value: Any) -> bool:
     return isinstance(value, str) and value.lower() in OPERATORS
 
 
+def _isQueryable(value: Any) -> bool:
+    """A query builder, or anything that compiles like one (a model query)."""
+    if isinstance(value, Builder):
+        return True
+    return not isinstance(value, (str, type)) and hasattr(value, "toSql") and hasattr(value, "getBindings")
+
+
 def _flatten(items: Iterable[Any]) -> Iterable[Any]:
     for item in items:
         if isinstance(item, (list, tuple)):
@@ -666,8 +1372,57 @@ def _flatten(items: Iterable[Any]) -> Iterable[Any]:
             yield item
 
 
+def _wrapList(value: Any) -> list[Any]:
+    return list(value) if isinstance(value, (list, tuple)) else [value]
+
+
 def _aliasOf(column: str) -> str:
     lowered = column.lower()
     if " as " in lowered:
         return column[lowered.index(" as ") + 4:].strip()
     return column.split(".")[-1]
+
+
+def _selectableColumn(column: str) -> tuple[str, str]:
+    """What to select for pluck() and value(), and the key the row comes back under.
+    A JSON path gets itself as alias, so `meta->name` reads back as row['meta->name']."""
+    if isinstance(column, str) and "->" in column and " as " not in column.lower():
+        return f"{column} as {column}", column
+    return column, _aliasOf(str(column))
+
+
+def _readKey(row: Any, key: str, fallback: str | None = None) -> Any:
+    """A value from a dict row or a model, by key."""
+    if isinstance(row, dict):
+        if key in row:
+            return row[key]
+        return row.get(fallback) if fallback is not None else None
+    value = _get(row, key)
+    if value is None and fallback is not None:
+        value = _get(row, fallback)
+    return value
+
+
+def _datePart(whereType: str, value: Any) -> Any:
+    """The value a date-part where compares with, in the shape each database returns:
+    dates as YYYY-MM-DD, times as HH:MM:SS, days and months zero padded as Laravel pads them."""
+    if whereType == "Date":
+        if isinstance(value, (datetime.datetime, datetime.date)):
+            return value.isoformat()[:10]
+        return value
+    if whereType == "Time":
+        if isinstance(value, (datetime.datetime, datetime.time)):
+            return value.strftime("%H:%M:%S")
+        return value
+    if whereType in ("Day", "Month"):
+        if isinstance(value, (datetime.datetime, datetime.date)):
+            value = value.day if whereType == "Day" else value.month
+        try:
+            return f"{int(value):02d}"
+        except (TypeError, ValueError):
+            return value
+    if whereType == "Year":
+        if isinstance(value, (datetime.datetime, datetime.date)):
+            return str(value.year)
+        return value
+    return value

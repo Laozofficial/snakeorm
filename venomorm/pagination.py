@@ -6,6 +6,11 @@ written against a Laravel API reads a Venom one unchanged.
 
 from __future__ import annotations
 
+import base64
+import binascii
+import datetime
+import decimal
+import json
 import math
 from typing import Any, Callable, Iterator
 from urllib.parse import urlencode
@@ -215,3 +220,271 @@ class LengthAwarePaginator(Paginator):
             "to": this.lastItem(),
             "total": this.total_,
         }
+
+
+_cursorResolver: Callable[[str], Any] | None = None
+
+
+class Cursor:
+    """Where a cursor page starts: the order-by values of one row, and which way to read from it.
+
+    Encoded the way Laravel encodes it (URL-safe base64 of compact JSON with a
+    `_pointsToNextItems` flag), so a cursor from a Laravel API works here and the reverse."""
+
+    def __init__(this, parameters: dict[str, Any], pointsToNextItems: bool = True) -> None:
+        this.parameters = dict(parameters)
+        this.pointsToNextItems_ = bool(pointsToNextItems)
+
+    def parameter(this, name: str) -> Any:
+        if name not in this.parameters:
+            raise KeyError(f"Unable to find parameter [{name}] in pagination item.")
+        return this.parameters[name]
+
+    def parameterNames(this) -> list[str]:
+        return list(this.parameters)
+
+    def pointsToNextItems(this) -> bool:
+        return this.pointsToNextItems_
+
+    def pointsToPreviousItems(this) -> bool:
+        return not this.pointsToNextItems_
+
+    def toDict(this) -> dict[str, Any]:
+        return {**this.parameters, "_pointsToNextItems": this.pointsToNextItems_}
+
+    def toArray(this) -> dict[str, Any]:
+        return this.toDict()
+
+    def encode(this) -> str:
+        # PHP's json_encode writes no spaces and escapes "/" as "\/"; matching it keeps cursors identical.
+        encodedJson = json.dumps(this.toDict(), separators=(",", ":")).replace("/", "\\/")
+        encoded = base64.b64encode(encodedJson.encode("utf-8")).decode("ascii")
+        return encoded.replace("+", "-").replace("/", "_").replace("=", "")
+
+    @classmethod
+    def fromEncoded(cls, encodedString: Any) -> "Cursor | None":
+        """None for anything that is not a valid cursor, so a tampered URL reads as the first page."""
+        if not isinstance(encodedString, str) or not encodedString:
+            return None
+        text = encodedString.replace("-", "+").replace("_", "/")
+        text += "=" * (-len(text) % 4)
+        try:
+            parameters = json.loads(base64.b64decode(text).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, binascii.Error):
+            return None
+        if not isinstance(parameters, dict) or "_pointsToNextItems" not in parameters:
+            return None
+        pointsToNextItems = parameters.pop("_pointsToNextItems")
+        return cls(parameters, bool(pointsToNextItems))
+
+    def __eq__(this, other: Any) -> bool:
+        return isinstance(other, Cursor) and other.toDict() == this.toDict()
+
+    def __repr__(this) -> str:
+        return f"Cursor({this.parameters!r}, pointsToNextItems={this.pointsToNextItems_})"
+
+
+class CursorPaginator:
+    """Laravel's cursor paginator: pages by "rows after this one" instead of an offset, so deep
+    pages stay fast and rows added meanwhile never shift a page. It knows no page numbers or total."""
+
+    def __init__(this, items: Any, perPage: int, cursor: Cursor | None = None, cursorName: str = "cursor",
+                 parameters: list[str] | None = None, path: str | None = None) -> None:
+        this.perPage = int(perPage)
+        this.cursor_ = cursor
+        this.cursorName = cursorName
+        this.parameters = list(parameters or [])
+        this.path = path if path is not None else Paginator.resolveCurrentPath()
+        this.query: dict[str, Any] = {}
+        this.fragment: str | None = None
+        allItems = list(items)
+        this.hasMore = len(allItems) > this.perPage
+        allItems = allItems[: this.perPage]
+        if cursor is not None and cursor.pointsToPreviousItems():
+            allItems.reverse()
+        this.items = Collection(allItems)
+
+    # Resolving the request's cursor ---------------------------------------------
+
+    @staticmethod
+    def currentCursorResolver(resolver: Callable[[str], Any] | None) -> None:
+        """How to read the cursor from the request. Without one, the page resolver is asked for the cursor name."""
+        global _cursorResolver
+        _cursorResolver = resolver
+
+    @staticmethod
+    def resolveCurrentCursor(cursorName: str = "cursor", default: Cursor | None = None) -> Cursor | None:
+        resolver = _cursorResolver or _pageResolver
+        if resolver is None:
+            return default
+        value = resolver(cursorName)
+        if isinstance(value, Cursor):
+            return value
+        return Cursor.fromEncoded(value) or default
+
+    # Cursors --------------------------------------------------------------------
+
+    def cursor(this) -> Cursor | None:
+        return this.cursor_
+
+    def getCursorName(this) -> str:
+        return this.cursorName
+
+    def nextCursor(this) -> Cursor | None:
+        if (this.cursor_ is None and not this.hasMore) or (
+                this.cursor_ is not None and this.cursor_.pointsToNextItems() and not this.hasMore):
+            return None
+        if not this.items:
+            return None
+        return this.getCursorForItem(this.items[-1], True)
+
+    def previousCursor(this) -> Cursor | None:
+        if this.cursor_ is None or (this.cursor_.pointsToPreviousItems() and not this.hasMore):
+            return None
+        if not this.items:
+            return None
+        return this.getCursorForItem(this.items[0], False)
+
+    def getCursorForItem(this, item: Any, isNext: bool = True) -> Cursor:
+        return Cursor(this.getParametersForItem(item), isNext)
+
+    def getParametersForItem(this, item: Any) -> dict[str, Any]:
+        """The item's value for each order-by column, falling back to the name after the table prefix."""
+        values = {}
+        for name in this.parameters:
+            if not name:
+                continue
+            shortName = name.rsplit(".", 1)[-1]
+            value = _readItem(item, name)
+            if value is None:
+                value = _readItem(item, shortName)
+            values[name] = _primitive(value)
+        return values
+
+    # URLs -----------------------------------------------------------------------
+
+    def url(this, cursor: Cursor | None) -> str:
+        parameters = {} if cursor is None else {this.cursorName: cursor.encode()}
+        if this.query:
+            parameters = {**this.query, **parameters}
+        separator = "&" if "?" in this.path else "?"
+        fragment = f"#{this.fragment}" if this.fragment else ""
+        return f"{this.path}{separator}{urlencode(parameters)}{fragment}"
+
+    def nextPageUrl(this) -> str | None:
+        nextCursor = this.nextCursor()
+        return None if nextCursor is None else this.url(nextCursor)
+
+    def previousPageUrl(this) -> str | None:
+        previousCursor = this.previousCursor()
+        return None if previousCursor is None else this.url(previousCursor)
+
+    def withPath(this, path: str) -> "CursorPaginator":
+        this.path = path
+        return this
+
+    def setPath(this, path: str) -> "CursorPaginator":
+        return this.withPath(path)
+
+    def appends(this, key: str | dict, value: Any = None) -> "CursorPaginator":
+        if isinstance(key, dict):
+            this.query.update({name: item for name, item in key.items() if name != this.cursorName})
+        elif key != this.cursorName:
+            this.query[key] = value
+        return this
+
+    def withQueryString(this) -> "CursorPaginator":
+        return this.appends(Paginator.resolveQueryString())
+
+    def withFragment(this, fragment: str | None) -> "CursorPaginator":
+        this.fragment = fragment
+        return this
+
+    # State ----------------------------------------------------------------------
+
+    def hasMorePages(this) -> bool:
+        return ((this.cursor_ is None and this.hasMore)
+                or (this.cursor_ is not None and this.cursor_.pointsToNextItems() and this.hasMore)
+                or (this.cursor_ is not None and this.cursor_.pointsToPreviousItems()))
+
+    def hasPages(this) -> bool:
+        return not this.onFirstPage() or this.hasMorePages()
+
+    def onFirstPage(this) -> bool:
+        return this.cursor_ is None or (this.cursor_.pointsToPreviousItems() and not this.hasMore)
+
+    def onLastPage(this) -> bool:
+        return not this.hasMorePages()
+
+    def getCollection(this) -> Collection:
+        return this.items
+
+    def through(this, callback: Callable[[Any], Any]) -> "CursorPaginator":
+        this.items = this.items.map(callback)
+        return this
+
+    def count(this) -> int:
+        return len(this.items)
+
+    def isEmpty(this) -> bool:
+        return len(this.items) == 0
+
+    def isNotEmpty(this) -> bool:
+        return len(this.items) > 0
+
+    def __iter__(this) -> Iterator[Any]:
+        return iter(this.items)
+
+    def __len__(this) -> int:
+        return len(this.items)
+
+    def __getitem__(this, index: int) -> Any:
+        return this.items[index]
+
+    def toDict(this) -> dict[str, Any]:
+        nextCursor = this.nextCursor()
+        previousCursor = this.previousCursor()
+        return {
+            "data": this.items.toDict(),
+            "path": this.path,
+            "per_page": this.perPage,
+            "next_cursor": nextCursor.encode() if nextCursor else None,
+            "next_page_url": this.url(nextCursor) if nextCursor else None,
+            "prev_cursor": previousCursor.encode() if previousCursor else None,
+            "prev_page_url": this.url(previousCursor) if previousCursor else None,
+        }
+
+    def toArray(this) -> dict[str, Any]:
+        return this.toDict()
+
+    def toJson(this, **options: Any) -> str:
+        return json.dumps(this.toDict(), default=str, **options)
+
+    def toResponse(this):
+        from starlette.responses import JSONResponse
+
+        return JSONResponse(this.toDict())
+
+
+def _readItem(item: Any, key: str) -> Any:
+    if isinstance(item, dict):
+        return item.get(key)
+    getter = getattr(item, "getAttribute", None)
+    if callable(getter):
+        return getter(key)
+    return getattr(item, key, None)
+
+
+def _primitive(value: Any) -> Any:
+    """Cursor values go into JSON, so dates and decimals become the strings the database compares with."""
+    if isinstance(value, datetime.datetime):
+        return value.isoformat(sep=" ")
+    if isinstance(value, (datetime.date, datetime.time)):
+        return value.isoformat()
+    if isinstance(value, decimal.Decimal):
+        return str(value)
+    if hasattr(value, "value") and type(value).__module__ != "builtins" and hasattr(type(value), "__members__"):
+        return value.value
+    if value is not None and not isinstance(value, (str, int, float, bool)):
+        raise ValueError("Only primitive values, dates and enums can be used as cursor parameters.")
+    return value
