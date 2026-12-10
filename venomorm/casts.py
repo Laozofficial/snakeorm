@@ -180,6 +180,39 @@ def useEncrypter(encrypter: Any) -> None:
     _encrypter = encrypter
 
 
+class Pbkdf2Hasher:
+    """The hashed cast's hasher when none is set: salted PBKDF2-SHA256 from the standard library,
+    stored as pbkdf2_sha256$iterations$salt$hash. Check a value with Pbkdf2Hasher().check(plain, hashed)."""
+
+    prefix = "pbkdf2_sha256$"
+
+    def __init__(this, iterations: int = 600_000) -> None:
+        this.iterations = iterations
+
+    def make(this, value: str) -> str:
+        import base64
+        import hashlib
+        import secrets
+
+        salt = secrets.token_hex(16)
+        digest = hashlib.pbkdf2_hmac("sha256", str(value).encode(), salt.encode(), this.iterations)
+        return f"{this.prefix}{this.iterations}${salt}${base64.b64encode(digest).decode()}"
+
+    def isHashed(this, value: Any) -> bool:
+        return isinstance(value, str) and value.startswith(this.prefix) and value.count("$") == 3
+
+    def check(this, value: str, hashed: str) -> bool:
+        import base64
+        import hashlib
+        import hmac
+
+        if not this.isHashed(hashed):
+            return False
+        _, iterations, salt, expected = hashed.split("$")
+        digest = hashlib.pbkdf2_hmac("sha256", str(value).encode(), salt.encode(), int(iterations))
+        return hmac.compare_digest(base64.b64encode(digest).decode(), expected)
+
+
 def useHasher(hasher: Any) -> None:
     """What the `hashed` cast uses: anything with make(value) and, ideally, isHashed(value)
     (Venom's Hash). Standalone, pass e.g. an object wrapping bcrypt or argon2."""
@@ -213,12 +246,10 @@ def _wantsBytes(encrypter: Any) -> bool:
 def hashValue(value: Any) -> Any:
     if value is None:
         return None
-    if _hasher is None:
-        raise RuntimeError("The hashed cast needs a hasher. Call venomorm.casts.useHasher(...) first. "
-                           "A Venom app sets this up for you.")
-    if hasattr(_hasher, "isHashed") and _hasher.isHashed(value):
+    hasher = _hasher if _hasher is not None else Pbkdf2Hasher()
+    if hasattr(hasher, "isHashed") and hasher.isHashed(value):
         return value
-    return _hasher.make(value)
+    return hasher.make(value)
 
 
 # Class based casts --------------------------------------------------------------

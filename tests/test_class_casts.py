@@ -157,3 +157,16 @@ def test_with_casts_and_merge_casts():
     assert order.priority == "1"
     plain = Order.first().mergeCasts({"priority": "string"})
     assert plain.priority == "1" and plain.hasCast("priority", "string")
+
+
+def test_hashed_cast_defaults_to_pbkdf2_without_a_hasher():
+    from venomorm import Pbkdf2Hasher, casts
+
+    saved = casts._hasher
+    casts._hasher = None
+    try:
+        hashed = casts.hashValue("secret")
+        assert hashed.startswith("pbkdf2_sha256$") and casts.hashValue(hashed) == hashed
+        assert Pbkdf2Hasher().check("secret", hashed) and not Pbkdf2Hasher().check("wrong", hashed)
+    finally:
+        casts._hasher = saved

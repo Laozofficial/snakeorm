@@ -185,7 +185,7 @@ def runSeeder(settings: ProjectSettings, io: Any, className: str | None = None, 
         seeder = seederClass()
         seeder.command = io
         io.comment(f"Seeding: {seederClass.__name__}")
-        seeder.run()
+        seeder()
         io.info(f"Seeded:  {seederClass.__name__}")
     finally:
         DB.setDefaultConnection(previous)

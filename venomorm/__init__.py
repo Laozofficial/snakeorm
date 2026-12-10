@@ -10,6 +10,7 @@ from venomorm.casts import (
     CastsInboundAttributes,
     useDateClass,
     useEncrypter,
+    Pbkdf2Hasher,
     useHasher,
     useNow,
 )
@@ -28,7 +29,7 @@ from venomorm.exceptions import (
 )
 from venomorm.factories import CrossJoinSequence, Factory, HasFactory, Sequence, fake
 from venomorm.keys import HasUlids, HasUuids, HasVersion4Uuids, orderedUuid, ulid
-from venomorm.migrations import Migration, Migrator
+from venomorm.migrations import Migration, Migrator, SchemaDumpError, SchemaDumper
 from venomorm.model import Attribute, Model, RelatedCollection, Scope, SoftDeletes
 from venomorm.prunable import MassPrunable, Prunable
 from venomorm.lazy import LazyCollection
@@ -49,7 +50,7 @@ from venomorm.relations import (
     Pivot,
     Relation,
 )
-from venomorm.schema import Blueprint, Schema
+from venomorm.schema import Blueprint, Schema, TableDescription
 from venomorm.scopes import GlobalScope
 from venomorm.seeding import Seeder, WithoutModelEvents
 
@@ -57,11 +58,11 @@ __version__ = "0.0.5"
 
 __all__ = [
     "ArrayObject", "AsArrayObject", "AsCollection", "AsEnumArrayObject", "AsEnumCollection", "CastsAttributes", "CastsInboundAttributes",
-    "useEncrypter", "useHasher",
+    "useEncrypter", "useHasher", "Pbkdf2Hasher",
     "Attribute", "BelongsTo", "BelongsToMany", "Builder", "Collection", "Connection", "CrossJoinSequence", "DB",
     "DatabaseManager", "EloquentBuilder", "Expression", "Factory", "GlobalScope", "HasFactory", "HasMany", "HasManyThrough", "HasOne", "HasOneThrough", "HasUlids", "HasUuids", "HasVersion4Uuids", "orderedUuid", "ulid",
     "LazyLoadingViolationException", "LengthAwarePaginator", "MassAssignmentException", "MassPrunable", "MissingAttributeException", "MultipleRecordsFoundException", "Prunable", "QueryExecuted", "RecordsNotFoundException", "Blueprint", "Migration", "Migrator", "Model",
-    "ModelNotFound", "MorphedByMany", "MorphMany", "MorphOne", "MorphTo", "MorphToMany", "Paginator", "Cursor", "CursorPaginator", "LazyCollection", "Pivot",
+    "ModelNotFound", "MorphedByMany", "MorphMany", "MorphOne", "MorphTo", "MorphToMany", "Paginator", "SchemaDumper", "SchemaDumpError", "TableDescription", "Cursor", "CursorPaginator", "LazyCollection", "Pivot",
     "QueryException", "RelatedCollection", "Relation", "RelationNotFound", "Schema", "Scope", "Seeder", "WithoutModelEvents", "Sequence", "SoftDeletes",
     "fake", "useDateClass",
     "useNow", "__version__",

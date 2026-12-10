@@ -67,7 +67,7 @@ class VenomormRefresher:
         if seed:
             # In this process, on this connection: an in-memory database lives only here
             seeders = importlib.import_module("database.seeders.DatabaseSeeder")
-            seeders.DatabaseSeeder().run()
+            seeders.DatabaseSeeder()()
 
 
 class DatabaseServiceProvider:
