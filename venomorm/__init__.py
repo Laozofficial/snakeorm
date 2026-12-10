@@ -28,7 +28,7 @@ from venomorm.relations import (
 from venomorm.schema import Blueprint, Schema
 from venomorm.seeding import Seeder
 
-__version__ = "0.0.4"
+__version__ = "0.0.5"
 
 __all__ = [
     "Attribute", "BelongsTo", "BelongsToMany", "Builder", "Collection", "Connection", "CrossJoinSequence", "DB",

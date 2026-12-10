@@ -11,6 +11,12 @@ read and patched:
 
 ## [Unreleased]
 
+## [0.0.5] - 2026-12-10
+
+### Added
+
+- Under `venom serve`, model types follow your models: when the server starts or reloads after a file in `app/Models` changed, the stubs in `.venom/types` are written again. Only in a project that already ran `venom model:types`, and only under the reloading development server.
+
 ## [0.0.4] - 2026-12-10
 
 ### Added

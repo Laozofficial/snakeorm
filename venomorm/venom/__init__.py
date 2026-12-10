@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import datetime
 import importlib
+import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -89,7 +91,21 @@ class DatabaseServiceProvider:
         forgetFakers()
 
     def boot(this) -> None:
-        pass
+        this.refreshModelTypesForTheDevelopmentServer()
+
+    def refreshModelTypesForTheDevelopmentServer(this) -> None:
+        """Under `venom serve`, which sets VENOM_DEV_SERVER and boots again after every reload: when a
+        model changed since `venom model:types` last ran, its stubs are written again. Never anywhere
+        else, and never in a project that does not use model types."""
+        if os.environ.get("VENOM_DEV_SERVER") != "1":
+            return
+        from venomorm.venom.modeltypes import refreshStaleModelTypes
+
+        try:
+            if refreshStaleModelTypes(Path(this.app.basePath)):
+                print("Model types refreshed: a model changed.", file=sys.stderr)
+        except Exception as problem:  # noqa: BLE001  (stale stubs must never stop the server)
+            print(f"Model types were not refreshed: {problem}", file=sys.stderr)
 
     def tinkerNames(this) -> dict[str, Any]:
         """What `venom tinker` has imported already: DB, Schema, Model, the relations, factories."""
