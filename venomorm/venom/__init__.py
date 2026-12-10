@@ -26,7 +26,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from venomorm.casts import useDateClass, useNow
+from venomorm.casts import useDateClass, useEncrypter, useHasher, useNow
 from venomorm.connection import DB
 from venomorm.exceptions import ModelNotFound
 from venomorm.factories import forgetFakers
@@ -81,6 +81,7 @@ class DatabaseServiceProvider:
 
         this.configureConnections()
         this.useCarbonDates()
+        this.useAppEncrypterAndHasher()
         Database.resolveConnectionsUsing(lambda name=None: DB.connection(name))
         Database.refreshUsing(VenomormRefresher())
         NotFound.register(ModelNotFound)
@@ -134,6 +135,12 @@ class DatabaseServiceProvider:
         DB.purge()
         DB.configure({**settings, "connections": connections})
 
+    def useAppEncrypterAndHasher(this) -> None:
+        """The encrypted casts use the app's Crypt (APP_KEY) and the hashed cast its Hash, both
+        resolved when a value is cast, so a key set after boot is still the one used."""
+        useEncrypter(_AppEncrypter())
+        useHasher(_AppHasher())
+
     def useCarbonDates(this) -> None:
         """Model dates are Carbon in the app timezone, as in Laravel: $post->created_at->diffForHumans().
         Timestamps come from Carbon.now(), so Carbon.setTestNow() freezes them too."""
@@ -157,11 +164,17 @@ def bridgeModelEvents() -> None:
     original = Model._fireEvent
 
     def fireEvent(this: Any, eventKind: str) -> Any:
+        from venomorm.model import _eventsMuted
+
+        if _eventsMuted.get():
+            return True   # Model.withoutEvents() mutes the app's dispatcher too
         result = original(this, eventKind)
         if result is False:
             return False
         modelClass = type(this)
-        mapped = (getattr(modelClass, "dispatchesEvents", None) or {}).get(eventKind)
+        # Read from the class dictionaries: an unknown attribute on a model class starts a query
+        declared = next((base.__dict__["dispatchesEvents"] for base in modelClass.__mro__ if "dispatchesEvents" in base.__dict__), None)
+        mapped = (declared or {}).get(eventKind)
         if mapped is not None:
             if Event.until(mapped(this)) is False:
                 return False
@@ -171,6 +184,30 @@ def bridgeModelEvents() -> None:
 
     Model._fireEvent = fireEvent
     _modelEventsBridged = True
+
+
+class _AppEncrypter:
+    def encryptString(this, value: str) -> str:
+        from venom.encryption import Crypt
+
+        return Crypt.encryptString(value)
+
+    def decryptString(this, payload: str) -> str:
+        from venom.encryption import Crypt
+
+        return Crypt.decryptString(payload)
+
+
+class _AppHasher:
+    def make(this, value: str) -> str:
+        from venom_auth.hashing import Hash
+
+        return Hash.make(value)
+
+    def isHashed(this, value: str) -> bool:
+        from venom_auth.hashing import Hash
+
+        return Hash.isHashed(value)
 
 
 def connectPaginators() -> None:
