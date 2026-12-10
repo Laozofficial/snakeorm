@@ -632,9 +632,45 @@ class EloquentBuilder:
         this._applyGlobalScopes()
         return this.query.each(callback, size)
 
-    def cursor(this) -> Iterable["Model"]:
-        for model in this.get():
-            yield model
+    def cursor(this) -> Any:
+        """Models one at a time, as the driver hands rows over: a LazyCollection. Relationships
+        are not eager loaded here, as in Laravel; use lazy() or lazyById() for that."""
+        this._applyGlobalScopes()
+        return this.query.cursor()
+
+    def lazy(this, chunkSize: int = 1000) -> Any:
+        """A LazyCollection that reads chunkSize rows at a time. With no orderBy, models are
+        ordered by their primary key, as in Laravel."""
+        this._applyGlobalScopes()
+        if not this.query.orders:
+            this.query.orderBy(this.modelClass.qualifyColumn(this.modelClass.primaryKey))
+        return this.query.lazy(chunkSize)
+
+    def _keyColumn(this, column: str | None, alias: str | None) -> tuple[str, str | None]:
+        """chunkById and friends page by the model's own primary key unless told otherwise."""
+        if column is not None:
+            return column, alias
+        return this.modelClass.qualifyColumn(this.modelClass.primaryKey), alias or this.modelClass.primaryKey
+
+    def chunkById(this, count: int, callback: Callable, column: str | None = None, alias: str | None = None) -> bool:
+        this._applyGlobalScopes()
+        return this.query.chunkById(count, callback, *this._keyColumn(column, alias))
+
+    def chunkByIdDesc(this, count: int, callback: Callable, column: str | None = None, alias: str | None = None) -> bool:
+        this._applyGlobalScopes()
+        return this.query.chunkByIdDesc(count, callback, *this._keyColumn(column, alias))
+
+    def eachById(this, callback: Callable, count: int = 1000, column: str | None = None, alias: str | None = None) -> bool:
+        this._applyGlobalScopes()
+        return this.query.eachById(callback, count, *this._keyColumn(column, alias))
+
+    def lazyById(this, chunkSize: int = 1000, column: str | None = None, alias: str | None = None) -> Any:
+        this._applyGlobalScopes()
+        return this.query.lazyById(chunkSize, *this._keyColumn(column, alias))
+
+    def lazyByIdDesc(this, chunkSize: int = 1000, column: str | None = None, alias: str | None = None) -> Any:
+        this._applyGlobalScopes()
+        return this.query.lazyByIdDesc(chunkSize, *this._keyColumn(column, alias))
 
     # Writing ---------------------------------------------------------------
 

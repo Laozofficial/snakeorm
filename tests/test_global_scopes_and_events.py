@@ -160,3 +160,34 @@ def test_global_scopes_reach_forwarded_query_methods():
     assert Memo.where("id", ">", 0).sole().id == kept.id
     assert [memo.body for memo in Memo.cursorPaginate(5).items] == ["kept"]
     assert len(list(Memo.withTrashed().lazyById(10))) == 2
+
+
+def test_model_streaming_uses_the_key_and_streams():
+    import enum
+
+    from venomorm import LazyCollection
+
+    class Shade(enum.Enum):
+        DARK = "dark"
+
+    class Swatch(Model):
+        primaryKey = "code"
+        incrementing = True
+        fillable = ["name", "shade"]
+        casts = {"shade": Shade}
+
+    with Schema.create("swatches") as table:
+        table.increments("code")
+        table.string("name")
+        table.string("shade").nullable()
+        table.timestamps()
+    for name in ["a", "b", "c"]:
+        Swatch.create({"name": name, "shade": Shade.DARK})
+    assert isinstance(Swatch.query().cursor(), LazyCollection)
+    assert [swatch.name for swatch in Swatch.query().cursor()] == ["a", "b", "c"]
+    assert [swatch.name for swatch in Swatch.query().lazy(2)] == ["a", "b", "c"]
+    assert [swatch.name for swatch in Swatch.query().lazyById(2)] == ["a", "b", "c"]
+    pages = []
+    Swatch.query().chunkById(2, lambda swatches: pages.append([swatch.code for swatch in swatches]))
+    assert pages == [[1, 2], [3]]
+    assert '"shade": "dark"' in Swatch.find(1).toJson()
