@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from venomorm.support import plural, singular
+from venomorm.support import plural
 
 
 class ColumnDefinition:
@@ -38,9 +38,19 @@ class ColumnDefinition:
         this.isFirst = False
         this.isChange = False
         this.blueprint: Blueprint | None = None
+        # Laravel 12 modifiers: generated columns, MySQL invisible columns, charset and collation,
+        # and the first value of an auto-incrementing column
+        this.nullableWasSet = False
+        this.storedAsExpression: str | None = None
+        this.virtualAsExpression: str | None = None
+        this.isInvisible = False
+        this.charsetName: str | None = None
+        this.collationName: str | None = None
+        this.startingValueNumber: int | None = None
 
     def nullable(this, value: bool = True) -> "ColumnDefinition":
         this.isNullable = value
+        this.nullableWasSet = True
         return this
 
     def default(this, value: Any) -> "ColumnDefinition":
@@ -93,6 +103,51 @@ class ColumnDefinition:
 
     def change(this) -> "ColumnDefinition":
         this.isChange = True
+        return this
+
+    def storedAs(this, expression: str) -> "ColumnDefinition":
+        """A generated column the database computes and stores: table.string('full_name').storedAs("first || ' ' || last")."""
+        this.storedAsExpression = str(expression)
+        return this
+
+    def virtualAs(this, expression: str) -> "ColumnDefinition":
+        """A generated column computed when read (SQLite and MySQL; PostgreSQL only stores them)."""
+        this.virtualAsExpression = str(expression)
+        return this
+
+    def isGenerated(this) -> bool:
+        return this.storedAsExpression is not None or this.virtualAsExpression is not None
+
+    def invisible(this) -> "ColumnDefinition":
+        """MySQL leaves an invisible column out of `select *`. Other databases ignore it."""
+        this.isInvisible = True
+        return this
+
+    def charset(this, name: str) -> "ColumnDefinition":
+        this.charsetName = name
+        return this
+
+    def collation(this, name: str) -> "ColumnDefinition":
+        this.collationName = name
+        return this
+
+    def startingValue(this, value: int) -> "ColumnDefinition":
+        """The first value an auto-incrementing column hands out."""
+        this.startingValueNumber = int(value)
+        return this
+
+    def from_(this, value: int) -> "ColumnDefinition":
+        """Laravel's from(), spelled from_ because `from` is a Python keyword."""
+        return this.startingValue(value)
+
+    def fulltext(this, indexName: str | None = None, language: str | None = None) -> "ColumnDefinition":
+        if this.blueprint is not None:
+            this.blueprint.fullText(this.name, indexName, language)
+        return this
+
+    def spatialIndex(this, indexName: str | None = None) -> "ColumnDefinition":
+        if this.blueprint is not None:
+            this.blueprint.spatialIndex(this.name, indexName)
         return this
 
     def constrained(this, table: str | None = None, column: str = "id", indexName: str | None = None) -> "ForeignKeyDefinition":
@@ -172,10 +227,18 @@ class ForeignKeyDefinition:
 
 
 class IndexDefinition:
-    def __init__(this, indexType: str, columns: list[str], indexName: str | None, table: str) -> None:
+    def __init__(this, indexType: str, columns: list[str], indexName: str | None, table: str,
+                 language: str | None = None) -> None:
         this.indexType = indexType
         this.columns = columns
-        this.indexName = indexName or f"{table}_{'_'.join(columns)}_{indexType}"
+        this.indexName = indexName or defaultIndexName(table, columns, indexType)
+        this.language = language
+
+
+def defaultIndexName(table: str, columns: list[str], indexType: str) -> str:
+    """Laravel's convention: posts_user_id_published_index. Column names keep their case, so indexes
+    made before this helper existed are still found by dropIndex(['column'])."""
+    return f"{table}_{'_'.join(columns)}_{indexType.lower()}"
 
 
 class Command:
@@ -237,8 +300,8 @@ class Blueprint:
     def uuid(this, name: str = "uuid") -> ColumnDefinition:
         return this.addColumn("uuid", name)
 
-    def ulid(this, name: str = "ulid") -> ColumnDefinition:
-        return this.addColumn("char", name, length=26)
+    def ulid(this, name: str = "ulid", length: int = 26) -> ColumnDefinition:
+        return this.addColumn("char", name, length=length)
 
     def string(this, name: str, length: int = 255) -> ColumnDefinition:
         return this.addColumn("string", name, length=length)
@@ -294,6 +357,9 @@ class Blueprint:
     def foreignUuid(this, name: str) -> ColumnDefinition:
         return this.uuid(name)
 
+    def foreignUlid(this, name: str, length: int = 26) -> ColumnDefinition:
+        return this.ulid(name, length)
+
     def float_(this, name: str, precision: int = 53) -> ColumnDefinition:
         return this.addColumn("float", name, precision=precision)
 
@@ -340,6 +406,32 @@ class Blueprint:
     def softDeletes(this, column: str = "deleted_at", precision: int = 0) -> ColumnDefinition:
         return this.timestamp(column, precision).nullable()
 
+    def timestampTz(this, name: str, precision: int = 0) -> ColumnDefinition:
+        return this.addColumn("timestampTz", name, precision=precision)
+
+    def timestampsTz(this, precision: int = 0) -> None:
+        this.timestampTz("created_at", precision).nullable()
+        this.timestampTz("updated_at", precision).nullable()
+
+    def nullableTimestampsTz(this, precision: int = 0) -> None:
+        this.timestampsTz(precision)
+
+    def softDeletesTz(this, column: str = "deleted_at", precision: int = 0) -> ColumnDefinition:
+        return this.timestampTz(column, precision).nullable()
+
+    def dateTimeTz(this, name: str, precision: int = 0) -> ColumnDefinition:
+        return this.addColumn("dateTimeTz", name, precision=precision)
+
+    def timeTz(this, name: str, precision: int = 0) -> ColumnDefinition:
+        return this.addColumn("timeTz", name, precision=precision)
+
+    def geometry(this, name: str, subtype: str | None = None, srid: int = 0) -> ColumnDefinition:
+        """A spatial column. SQLite has no spatial types, so there it is stored as text."""
+        return this.addColumn("geometry", name, subtype=subtype, srid=srid)
+
+    def geography(this, name: str, subtype: str | None = None, srid: int = 4326) -> ColumnDefinition:
+        return this.addColumn("geography", name, subtype=subtype, srid=srid)
+
     def year(this, name: str) -> ColumnDefinition:
         return this.addColumn("year", name)
 
@@ -355,15 +447,37 @@ class Blueprint:
     def rememberToken(this) -> ColumnDefinition:
         return this.string("remember_token", 100).nullable()
 
-    def morphs(this, name: str) -> None:
+    def morphs(this, name: str, indexName: str | None = None) -> None:
         this.string(f"{name}_type")
         this.unsignedBigInteger(f"{name}_id")
-        this.index([f"{name}_type", f"{name}_id"])
+        this.index([f"{name}_type", f"{name}_id"], indexName)
 
-    def nullableMorphs(this, name: str) -> None:
+    def nullableMorphs(this, name: str, indexName: str | None = None) -> None:
         this.string(f"{name}_type").nullable()
         this.unsignedBigInteger(f"{name}_id").nullable()
-        this.index([f"{name}_type", f"{name}_id"])
+        this.index([f"{name}_type", f"{name}_id"], indexName)
+
+    def uuidMorphs(this, name: str, indexName: str | None = None) -> None:
+        """Polymorphic columns for models whose keys are UUIDs."""
+        this.string(f"{name}_type")
+        this.uuid(f"{name}_id")
+        this.index([f"{name}_type", f"{name}_id"], indexName)
+
+    def nullableUuidMorphs(this, name: str, indexName: str | None = None) -> None:
+        this.string(f"{name}_type").nullable()
+        this.uuid(f"{name}_id").nullable()
+        this.index([f"{name}_type", f"{name}_id"], indexName)
+
+    def ulidMorphs(this, name: str, indexName: str | None = None) -> None:
+        """Polymorphic columns for models whose keys are ULIDs."""
+        this.string(f"{name}_type")
+        this.ulid(f"{name}_id")
+        this.index([f"{name}_type", f"{name}_id"], indexName)
+
+    def nullableUlidMorphs(this, name: str, indexName: str | None = None) -> None:
+        this.string(f"{name}_type").nullable()
+        this.ulid(f"{name}_id").nullable()
+        this.index([f"{name}_type", f"{name}_id"], indexName)
 
     # Indexes and keys ------------------------------------------------------------
 
@@ -383,6 +497,15 @@ class Blueprint:
     def index(this, columns: str | list[str], indexName: str | None = None) -> None:
         this.indexes.append(IndexDefinition("index", this._columnsList(columns), indexName, this.table))
 
+    def fullText(this, columns: str | list[str], indexName: str | None = None, language: str | None = None) -> None:
+        """A full text index: FULLTEXT on MySQL, a gin to_tsvector index on PostgreSQL. SQLite has
+        no full text index on ordinary tables (FTS5 is a separate virtual table), so it is skipped there."""
+        this.indexes.append(IndexDefinition("fulltext", this._columnsList(columns), indexName, this.table, language))
+
+    def spatialIndex(this, columns: str | list[str], indexName: str | None = None) -> None:
+        """SPATIAL on MySQL, gist on PostgreSQL, skipped on SQLite where spatial columns are text."""
+        this.indexes.append(IndexDefinition("spatialIndex", this._columnsList(columns), indexName, this.table))
+
     def foreign(this, columns: str | list[str], indexName: str | None = None) -> ForeignKeyDefinition:
         definition = ForeignKeyDefinition(this, this._columnsList(columns), indexName)
         this.foreignKeys.append(definition)
@@ -400,12 +523,23 @@ class Blueprint:
         this.commands.append(Command("renameColumn", fromName=fromName, toName=toName))
 
     def dropIndex(this, indexName: str | list[str]) -> None:
-        name = indexName if isinstance(indexName, str) else f"{this.table}_{'_'.join(indexName)}_index"
+        name = indexName if isinstance(indexName, str) else defaultIndexName(this.table, list(indexName), "index")
         this.commands.append(Command("dropIndex", indexName=name))
 
     def dropUnique(this, indexName: str | list[str]) -> None:
-        name = indexName if isinstance(indexName, str) else f"{this.table}_{'_'.join(indexName)}_unique"
+        name = indexName if isinstance(indexName, str) else defaultIndexName(this.table, list(indexName), "unique")
         this.commands.append(Command("dropIndex", indexName=name))
+
+    def dropFullText(this, indexName: str | list[str]) -> None:
+        name = indexName if isinstance(indexName, str) else defaultIndexName(this.table, list(indexName), "fulltext")
+        this.commands.append(Command("dropFullText", indexName=name))
+
+    def dropSpatialIndex(this, indexName: str | list[str]) -> None:
+        name = indexName if isinstance(indexName, str) else defaultIndexName(this.table, list(indexName), "spatialindex")
+        this.commands.append(Command("dropSpatialIndex", indexName=name))
+
+    def renameIndex(this, fromName: str, toName: str) -> None:
+        this.commands.append(Command("renameIndex", fromName=fromName, toName=toName))
 
     def dropPrimary(this, indexName: str | None = None) -> None:
         this.commands.append(Command("dropPrimary", indexName=indexName))
@@ -416,6 +550,12 @@ class Blueprint:
 
     def dropTimestamps(this) -> None:
         this.dropColumn("created_at", "updated_at")
+
+    def dropTimestampsTz(this) -> None:
+        this.dropTimestamps()
+
+    def dropSoftDeletesTz(this, column: str = "deleted_at") -> None:
+        this.dropColumn(column)
 
     def dropSoftDeletes(this, column: str = "deleted_at") -> None:
         this.dropColumn(column)
