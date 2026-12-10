@@ -4,8 +4,20 @@ Runs on every driver the suite is pointed at."""
 import pytest
 
 from venomorm import (
-    BelongsTo, HasMany, HasManyThrough, HasOne, HasOneThrough, Model, MorphedByMany, MorphMany, MorphOne, MorphTo,
-    MorphToMany, Relation, Schema, SoftDeletes,
+    BelongsTo,
+    HasMany,
+    HasManyThrough,
+    HasOne,
+    HasOneThrough,
+    Model,
+    MorphedByMany,
+    MorphMany,
+    MorphOne,
+    MorphTo,
+    MorphToMany,
+    Relation,
+    Schema,
+    SoftDeletes,
 )
 
 

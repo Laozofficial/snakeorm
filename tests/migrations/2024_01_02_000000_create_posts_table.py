@@ -1,6 +1,7 @@
 from venomorm.migrations import Migration
 from venomorm.schema import Schema
 
+
 class CreatePostsTable(Migration):
     def up(this):
         with Schema.create('posts') as table:
