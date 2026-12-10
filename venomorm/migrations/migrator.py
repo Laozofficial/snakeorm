@@ -3,6 +3,10 @@
 Migration files live in a folder (database/migrations by default), are named
 `2024_01_01_000000_create_posts_table.py`, and each defines one Migration subclass.
 The `migrations` table records (migration, batch) so rollback undoes the last batch.
+
+When the migrations table does not exist yet and a schema dump does (database/schema/
+{connection}-schema.sql, written by `schema:dump`), `run` loads the dump first and then runs only
+the migrations newer than it, as Laravel does.
 """
 
 from __future__ import annotations
@@ -67,12 +71,45 @@ class MigrationRepository:
 
 class Migrator:
     def __init__(this, paths: list[str | Path] | str | Path, connectionName: str | None = None,
-                 output: Callable[[str], Any] | None = None, table: str = "migrations") -> None:
+                 output: Callable[[str], Any] | None = None, table: str = "migrations",
+                 schemaPath: str | Path | None = None) -> None:
         this.paths = [Path(path) for path in ([paths] if isinstance(paths, (str, Path)) else paths)]
         this.connectionName = connectionName
         this.connection = DB.connection(connectionName)
         this.repository = MigrationRepository(this.connection, table)
         this.output = output or (lambda line: None)
+        this.schemaPath = Path(schemaPath) if schemaPath else None
+
+    def schemaDumpPath(this) -> Path | None:
+        """The dump `migrate` loads into an empty database: the schemaPath given, or
+        database/schema/{connection}-schema.sql next to the first migrations folder. A folder
+        given as schemaPath holds one dump per connection."""
+        if this.schemaPath is not None and this.schemaPath.suffix != ".sql":
+            return this.schemaPath / f"{this.connection.name}-schema.sql"
+        if this.schemaPath is not None:
+            return this.schemaPath
+        if not this.paths:
+            return None
+        return this.paths[0].parent / "schema" / f"{this.connection.name}-schema.sql"
+
+    def install(this) -> bool:
+        """Create the migrations table. False when it already existed."""
+        if this.repository.repositoryExists():
+            return False
+        this.repository.createRepository()
+        return True
+
+    def loadSchemaIfFresh(this) -> bool:
+        """Load the schema dump when nothing has been migrated yet. True when a dump was loaded."""
+        dump = this.schemaDumpPath()
+        if dump is None or not dump.is_file() or this.repository.repositoryExists():
+            return False
+        from venomorm.migrations.schemadump import SchemaDumper
+
+        this.output(f"Loading stored database schema: {dump}")
+        SchemaDumper(this.connection, this.repository.table).load(dump)
+        this.output("Loaded stored database schema.")
+        return True
 
     # Discovery -----------------------------------------------------------------------
 
@@ -104,6 +141,8 @@ class Migrator:
     # Running ----------------------------------------------------------------------
 
     def run(this, pretend: bool = False, step: bool = False) -> list[str]:
+        if not pretend:
+            this.loadSchemaIfFresh()
         this.repository.createRepository()
         ran = set(this.repository.getRan())
         pending = [(name, file) for name, file in this.getMigrationFiles().items() if name not in ran]
@@ -127,11 +166,16 @@ class Migrator:
             completed.append(name)
         return completed
 
-    def rollback(this, steps: int | None = None, pretend: bool = False) -> list[str]:
+    def rollback(this, steps: int | None = None, pretend: bool = False, batch: int | None = None) -> list[str]:
+        """Undo the last batch, the last `steps` migrations, or one batch by number."""
         if not this.repository.repositoryExists():
             this.output("Migration table not found.")
             return []
-        rows = this.repository.getMigrations(steps) if steps else this.repository.getLast()
+        if batch is not None:
+            rows = list(this.connection.table(this.repository.table).where("batch", int(batch))
+                        .orderBy("migration", "desc").get())
+        else:
+            rows = this.repository.getMigrations(steps) if steps else this.repository.getLast()
         if not rows:
             this.output("Nothing to rollback.")
             return []
@@ -147,14 +191,22 @@ class Migrator:
             return []
         return this._rollbackRows(rows, pretend)
 
-    def fresh(this) -> list[str]:
-        this.connection.getSchemaBuilder().dropAllTables()
+    def fresh(this, dropViews: bool = False, step: bool = False) -> list[str]:
+        schema = this.connection.getSchemaBuilder()
+        if dropViews:
+            schema.dropAllViews()
+            this.output("Dropped all views successfully.")
+        schema.dropAllTables()
         this.output("Dropped all tables successfully.")
-        return this.run()
+        return this.run(step=step)
 
-    def refresh(this) -> list[str]:
-        this.reset()
-        return this.run()
+    def refresh(this, steps: int | None = None, step: bool = False) -> list[str]:
+        """Roll back every migration (or the last `steps`) and run them again."""
+        if steps:
+            this.rollback(steps=steps)
+        else:
+            this.reset()
+        return this.run(step=step)
 
     def status(this) -> list[dict[str, Any]]:
         batches = this.repository.getMigrationBatches() if this.repository.repositoryExists() else {}
@@ -190,10 +242,34 @@ class Migrator:
     def _runMigration(this, migration: Migration, method: str) -> None:
         connection = DB.connection(migration.connection or this.connectionName)
         action = getattr(migration, method)
-        if migration.withinTransaction and connection.driver != "mysql":
-            connection.transaction(action)
-        else:
+        if not (migration.withinTransaction and connection.driver != "mysql"):
             action()
+            return
+        from venomorm.schema.sqliterebuild import ForeignKeysMustBeOff
+
+        try:
+            connection.transaction(action)
+        except ForeignKeysMustBeOff:
+            # A SQLite table rebuild needs foreign keys off, which only works outside a transaction.
+            # Everything the first attempt did was rolled back, so run it again with them paused.
+            if connection.driver != "sqlite" or connection.transactionLevel() != 0:
+                raise
+            this._runWithForeignKeysPaused(connection, action, type(migration).__name__)
+
+    def _runWithForeignKeysPaused(this, connection: Connection, action: Callable[[], Any], name: str) -> None:
+        def checked() -> None:
+            action()
+            problems = connection.select("pragma foreign_key_check")
+            if problems:
+                raise RuntimeError(
+                    f"{name} left {len(problems)} row(s) pointing at missing parents, first in "
+                    f"[{problems[0].get('table')}]. It was rolled back.")
+
+        connection.statement("pragma foreign_keys = off")
+        try:
+            connection.transaction(checked)
+        finally:
+            connection.statement("pragma foreign_keys = on")
 
     def _pretendSql(this, migration: Migration, method: str) -> list[str]:
         connection = DB.connection(migration.connection or this.connectionName)

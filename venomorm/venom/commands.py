@@ -5,63 +5,90 @@ entry points in VenomORM's pyproject.toml.
     venom migrate
     venom migrate --seed
     venom migrate:rollback --step=2
-    venom migrate:fresh --seed
+    venom migrate:fresh --seed --drop-views
     venom migrate:status
+    venom migrate:install
     venom db:seed --class=UserSeeder
+    venom db:wipe
+    venom db:show --counts
+    venom db:table users
+    venom model:show Post
+    venom model:prune
     venom model:types
+    venom schema:dump --prune
+
+The work itself lives in venomorm.console.tasks, shared with the standalone `venomorm` command;
+these classes only read their options and hand them over.
 """
 
 from __future__ import annotations
 
-import importlib
 from pathlib import Path
+from typing import Any, Callable
 
 from venom.console import Command
 from venom.support.project import bootApplication
 
+from venomorm.console import tasks
+from venomorm.console.output import ConsoleError
+from venomorm.console.project import ProjectSettings
 from venomorm.migrations import Migrator
 from venomorm.venom.modeltypes import STUB_FOLDER, usesModelTypes, writeModelTypes
-from venomorm.seeding import Seeder
 
 
-def runSeeder(command: Command, className: str | None = None) -> None:
-    bootApplication()
-    className = className or "DatabaseSeeder"
-    moduleName = className if "." in className else f"database.seeders.{className}"
-    shortName = className.rsplit(".", 1)[-1]
+def venomProject() -> ProjectSettings:
+    """A Venom app's layout, in the form the shared commands read."""
+    application = bootApplication()
+    return ProjectSettings(
+        root=Path(application.basePath),
+        migrations=[Path(application.databasePath("migrations"))],
+        seeders=Path(application.databasePath("seeders")),
+        factories=Path(application.databasePath("factories")),
+        schema=Path(application.databasePath("schema")),
+        models="app.Models",
+        consoleName="venom",
+    )
+
+
+def runTask(command: Command, task: Callable[..., int], *arguments: Any, **options: Any) -> int:
     try:
-        module = importlib.import_module(moduleName)
-    except ModuleNotFoundError as missing:
-        command.fail(f"No seeder named {shortName} was found. Expected database/seeders/{shortName}.py "
-                     f"to define class {shortName}(Seeder). Create one with: venom make:seeder {shortName}")
-        raise missing
-    seederClass = getattr(module, shortName, None)
-    if seederClass is None or not (isinstance(seederClass, type) and issubclass(seederClass, Seeder)):
-        command.fail(f"database/seeders/{shortName}.py does not define class {shortName}(Seeder).")
-    seeder = seederClass()
-    seeder.command = command
-    command.comment(f"Seeding: {shortName}")
-    seeder.run()
-    command.info(f"Seeded:  {shortName}")
-    command.newLine()
-    command.info("Database seeding completed successfully.")
+        return int(task(venomProject(), command, *arguments, **options) or 0)
+    except ConsoleError as problem:
+        command.fail(str(problem))
+        return 1
+
+
+def runSeeder(command: Command, className: str | None = None, database: str | None = None) -> None:
+    runTask(command, tasks.runSeeder, className, database)
+
+
+def optionalInteger(command: Command, name: str) -> int | None:
+    return int(command.option(name)) if command.hasOption(name) else None
+
+
+def listOption(command: Command, name: str) -> list[str] | None:
+    value = command.option(name)
+    if not value:
+        return None
+    return list(value) if isinstance(value, (list, tuple)) else [value]
 
 
 class DbSeedCommand(Command):
-    signature = "db:seed {--class=DatabaseSeeder : The seeder class to run} {--database= : The database connection to use}"
+    signature = (
+        "db:seed {--class=DatabaseSeeder : The seeder class to run}"
+        " {--database= : The database connection to use}"
+        " {--force : Run without asking, even in production}"
+    )
     description = "Seed the database with records"
 
     def handle(this) -> int:
-        runSeeder(this, this.option("class"))
+        if not tasks.confirmToProceed(this, this.hasOption("force")):
+            return 1
+        runSeeder(this, this.option("class"), this.option("database"))
         return 0
 
 
-
-PYRIGHT_BLOCK = (
-    "\n[tool.pyright]\n"
-    "# Model types written by `venom model:types`. To stop using them, delete this section and the .venom folder.\n"
-    f'stubPath = "{STUB_FOLDER}"\n'
-)
+PYRIGHT_BLOCK = tasks.pyrightBlock(STUB_FOLDER, "venom model:types")
 
 
 class ModelTypesCommand(Command):
@@ -84,23 +111,7 @@ class ModelTypesCommand(Command):
         return 0
 
     def configureEditor(this, basePath: Path) -> None:
-        pyproject = basePath / "pyproject.toml"
-        if pyproject.is_file():
-            text = pyproject.read_text(encoding="utf-8")
-            if "[tool.pyright]" not in text:
-                pyproject.write_text(text.rstrip("\n") + "\n" + PYRIGHT_BLOCK, encoding="utf-8")
-                this.line("Pointed editors at the stubs: [tool.pyright] stubPath in pyproject.toml.")
-            elif "stubPath" not in text:
-                pyproject.write_text(text.replace("[tool.pyright]\n", f'[tool.pyright]\nstubPath = "{STUB_FOLDER}"\n', 1), encoding="utf-8")
-                this.line("Pointed editors at the stubs: stubPath in [tool.pyright] of pyproject.toml.")
-            elif STUB_FOLDER not in text:
-                this.warn(f'pyproject.toml already sets a stubPath. Point it at "{STUB_FOLDER}" for editors to read the model types.')
-        gitignore = basePath / ".gitignore"
-        if gitignore.is_file():
-            lines = gitignore.read_text(encoding="utf-8").splitlines()
-            if not any(line.strip() in ("/.venom/", ".venom/", ".venom", "/.venom") for line in lines):
-                gitignore.write_text("\n".join(lines).rstrip("\n") + "\n/.venom/\n", encoding="utf-8")
-                this.line("Left the generated stubs out of git: /.venom/ in .gitignore.")
+        tasks.configureEditorForStubs(this, basePath, STUB_FOLDER, "venom model:types")
 
 
 class MigrateBaseCommand(Command):
@@ -117,12 +128,13 @@ class MigrateBaseCommand(Command):
     def migrator(this) -> Migrator:
         application = bootApplication()
         connectionName = this.option("database") if this.hasOption("database") else None
-        return Migrator(application.databasePath("migrations"), connectionName, output=this.line)
+        return Migrator(application.databasePath("migrations"), connectionName, output=this.line,
+                        schemaPath=application.databasePath("schema"))
 
     def seedIfAsked(this) -> None:
         if this.hasOption("seed"):
             this.newLine()
-            runSeeder(this, this.option("seeder") if this.hasOption("seeder") else None)
+            runSeeder(this, this.option("seeder") if this.hasOption("seeder") else None, this.option("database"))
 
 
 class MigrateCommand(MigrateBaseCommand):
@@ -132,84 +144,189 @@ class MigrateCommand(MigrateBaseCommand):
         " {--seeder= : The seeder class to run with --seed}"
         " {--pretend : Show the SQL that would run, without running it}"
         " {--step : Record each migration in its own batch so they roll back one at a time}"
+        " {--force : Run without asking, even in production}"
+        " {--path=* : A migrations folder to use instead}"
+        " {--schema-path= : The schema dump to load into an empty database}"
     )
     description = "Run the database migrations"
 
     def handle(this) -> int:
-        this.migrator().run(pretend=this.hasOption("pretend"), step=this.hasOption("step"))
-        if not this.hasOption("pretend"):
+        code = runTask(this, tasks.migrate, this.option("database"), this.hasOption("pretend"), this.hasOption("step"),
+                       False, None, this.hasOption("force"), listOption(this, "path"), this.option("schema-path"))
+        if code == 0 and not this.hasOption("pretend"):
             this.refreshModelTypes()
             this.seedIfAsked()
-        return 0
+        return code
+
+
+class MigrateInstallCommand(MigrateBaseCommand):
+    signature = "migrate:install {--database= : The database connection to use}"
+    description = "Create the migration repository"
+
+    def handle(this) -> int:
+        return runTask(this, tasks.migrateInstall, this.option("database"))
 
 
 class MigrateRollbackCommand(MigrateBaseCommand):
     signature = (
         "migrate:rollback {--database= : The database connection to use}"
         " {--step= : How many migrations to roll back}"
+        " {--batch= : Roll back one batch by its number}"
         " {--pretend : Show the SQL that would run, without running it}"
+        " {--force : Run without asking, even in production}"
+        " {--path=* : A migrations folder to use instead}"
     )
     description = "Rollback the last database migration"
 
     def handle(this) -> int:
-        steps = int(this.option("step")) if this.hasOption("step") else None
-        this.migrator().rollback(steps=steps, pretend=this.hasOption("pretend"))
-        if not this.hasOption("pretend"):
+        code = runTask(this, tasks.migrateRollback, this.option("database"), optionalInteger(this, "step"),
+                       optionalInteger(this, "batch"), this.hasOption("pretend"), this.hasOption("force"),
+                       listOption(this, "path"))
+        if code == 0 and not this.hasOption("pretend"):
             this.refreshModelTypes()
-        return 0
+        return code
 
 
 class MigrateResetCommand(MigrateBaseCommand):
-    signature = "migrate:reset {--database= : The database connection to use} {--pretend : Show the SQL that would run}"
+    signature = (
+        "migrate:reset {--database= : The database connection to use}"
+        " {--pretend : Show the SQL that would run}"
+        " {--force : Run without asking, even in production}"
+        " {--path=* : A migrations folder to use instead}"
+    )
     description = "Rollback all database migrations"
 
     def handle(this) -> int:
-        this.migrator().reset(pretend=this.hasOption("pretend"))
-        if not this.hasOption("pretend"):
+        code = runTask(this, tasks.migrateReset, this.option("database"), this.hasOption("pretend"),
+                       this.hasOption("force"), listOption(this, "path"))
+        if code == 0 and not this.hasOption("pretend"):
             this.refreshModelTypes()
-        return 0
+        return code
 
 
 class MigrateRefreshCommand(MigrateBaseCommand):
     signature = (
         "migrate:refresh {--database= : The database connection to use}"
+        " {--step= : Roll back and run again only the last N migrations}"
         " {--seed : Run the database seeders afterwards}"
         " {--seeder= : The seeder class to run with --seed}"
+        " {--force : Run without asking, even in production}"
+        " {--path=* : A migrations folder to use instead}"
     )
     description = "Reset and re-run all migrations"
 
     def handle(this) -> int:
-        this.migrator().refresh()
-        this.refreshModelTypes()
-        this.seedIfAsked()
-        return 0
+        code = runTask(this, tasks.migrateRefresh, this.option("database"), optionalInteger(this, "step"), False, None,
+                       this.hasOption("force"), listOption(this, "path"))
+        if code == 0:
+            this.refreshModelTypes()
+            this.seedIfAsked()
+        return code
 
 
 class MigrateFreshCommand(MigrateBaseCommand):
     signature = (
         "migrate:fresh {--database= : The database connection to use}"
+        " {--drop-views : Drop all views too}"
         " {--seed : Run the database seeders afterwards}"
         " {--seeder= : The seeder class to run with --seed}"
+        " {--step : Record each migration in its own batch}"
+        " {--force : Run without asking, even in production}"
+        " {--path=* : A migrations folder to use instead}"
+        " {--schema-path= : The schema dump to load into the empty database}"
     )
     description = "Drop all tables and re-run all migrations"
 
     def handle(this) -> int:
-        this.migrator().fresh()
-        this.refreshModelTypes()
-        this.seedIfAsked()
-        return 0
+        code = runTask(this, tasks.migrateFresh, this.option("database"), this.hasOption("drop-views"), False, None,
+                       this.hasOption("step"), this.hasOption("force"), listOption(this, "path"),
+                       this.option("schema-path"))
+        if code == 0:
+            this.refreshModelTypes()
+            this.seedIfAsked()
+        return code
 
 
 class MigrateStatusCommand(MigrateBaseCommand):
-    signature = "migrate:status {--database= : The database connection to use}"
+    signature = (
+        "migrate:status {--database= : The database connection to use}"
+        " {--pending : Only list pending migrations; exit 1 when there are any}"
+        " {--path=* : A migrations folder to use instead}"
+    )
     description = "Show the status of each migration"
 
     def handle(this) -> int:
-        rows = this.migrator().status()
-        if not rows:
-            this.comment("No migrations found.")
-            return 0
-        this.table(["Migration name", "Batch / Status"], [
-            [row["migration"], f"[{row['batch']}] Ran" if row["ran"] else "Pending"] for row in rows
-        ])
-        return 0
+        return runTask(this, tasks.migrateStatus, this.option("database"), this.hasOption("pending"), listOption(this, "path"))
+
+
+class DbWipeCommand(Command):
+    signature = (
+        "db:wipe {--database= : The database connection to use}"
+        " {--drop-views : Drop all views too}"
+        " {--force : Run without asking, even in production}"
+    )
+    description = "Drop all tables, and views with --drop-views"
+
+    def handle(this) -> int:
+        return runTask(this, tasks.dbWipe, this.option("database"), this.hasOption("drop-views"), this.hasOption("force"))
+
+
+class DbShowCommand(Command):
+    signature = (
+        "db:show {--database= : The database connection to use}"
+        " {--counts : Count the rows of each table}"
+        " {--views : List the views too}"
+        " {--json : Print JSON instead of text}"
+    )
+    description = "Display information about the database"
+
+    def handle(this) -> int:
+        return runTask(this, tasks.dbShow, this.option("database"), this.hasOption("counts"), this.hasOption("views"),
+                       this.hasOption("json"))
+
+
+class DbTableCommand(Command):
+    signature = (
+        "db:table {table? : The table to describe}"
+        " {--database= : The database connection to use}"
+        " {--json : Print JSON instead of text}"
+    )
+    description = "Display information about a table"
+
+    def handle(this) -> int:
+        return runTask(this, tasks.dbTable, this.argument("table"), this.option("database"), this.hasOption("json"))
+
+
+class ModelShowCommand(Command):
+    signature = "model:show {model : The model, like Post or app.Models.Post} {--json : Print JSON instead of text}"
+    description = "Show information about a model"
+
+    def handle(this) -> int:
+        return runTask(this, tasks.modelShow, this.argument("model"), this.hasOption("json"))
+
+
+class ModelPruneCommand(Command):
+    signature = (
+        "model:prune {--model=* : Only prune these models}"
+        " {--except=* : Skip these models}"
+        " {--chunk=1000 : How many records to delete per query}"
+        " {--pretend : Count what would be pruned, without deleting}"
+    )
+    description = "Prune models that are no longer needed"
+
+    def handle(this) -> int:
+        chunk = int(this.option("chunk") or 1000)
+        return runTask(this, tasks.modelPrune, listOption(this, "model"), listOption(this, "except"), chunk,
+                       this.hasOption("pretend"))
+
+
+class SchemaDumpCommand(Command):
+    signature = (
+        "schema:dump {--database= : The database connection to use}"
+        " {--path= : The file to write the dump to}"
+        " {--prune : Delete the migration files once the dump is written}"
+    )
+    description = "Dump the database schema"
+
+    def handle(this) -> int:
+        return runTask(this, tasks.schemaDump, this.option("database"), this.option("path"), this.hasOption("prune"))
