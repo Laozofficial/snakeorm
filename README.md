@@ -54,6 +54,31 @@ class Tag(Model):
 Relation.morphMap({'post': 'Post', 'video': 'Video'})  # store short names in *_type columns
 ```
 
+## Outside Venom
+
+VenomORM does not need the framework. Configure a connection once and use models anywhere:
+a Flask or FastAPI app, a Django project, a Celery worker or a script.
+
+```python
+from venomorm import DB
+
+DB.configure({"default": "main", "connections": {"main": {"driver": "sqlite", "database": "app.sqlite"}}})
+```
+
+Each thread gets its own connection, so threaded servers are safe, and a dropped connection is
+reopened on the next query. The `venomorm` command runs migrations, seeders and generators
+without Venom, reading the same dictionary from a `database.py` (`config = {...}`) or from
+`[tool.venomorm]` in `pyproject.toml`:
+
+```shell
+venomorm make:migration create_posts_table --create=posts
+venomorm migrate
+venomorm db:seed
+```
+
+The full guide, with Flask, FastAPI and Django examples:
+[VenomORM outside Venom](https://venom.twelveai.app/docs/0.x/venomorm-standalone).
+
 ## Migrations
 
 Declarative, the Venom default:
