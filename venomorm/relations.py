@@ -79,7 +79,22 @@ class RelationDeclaration:
 
     def bind(this, parent: "Model", parentClass: type["Model"] | None = None) -> "Relation":
         relation = this.relationClass(this, parent, parentClass or type(parent))
+        for name, arguments, keywordArguments in this.__dict__.get("_declaredChain", []):
+            getattr(relation, name)(*arguments, **keywordArguments)
         return relation
+
+    def __getattr__(this, name: str) -> Any:
+        """Any other relation or query method chained on the declaration is remembered and
+        applied to every relation it builds: comments = HasMany('Comment').where('approved', True)
+        or roles = BelongsToMany('Role').wherePivot('active', True).orderByPivot('created_at')."""
+        if name.startswith("_"):
+            raise AttributeError(name)
+
+        def remember(*arguments: Any, **keywordArguments: Any) -> "RelationDeclaration":
+            this.__dict__.setdefault("_declaredChain", []).append((name, arguments, keywordArguments))
+            return this
+
+        return remember
 
     # Chainable declaration options, as in Laravel
 
@@ -249,8 +264,23 @@ class Relation:
             constraint(this.query)
         if nested:
             this.query.with_(nested)
-        results = this.query.get()
+        results = this.eagerResults()
         this.match(models, results, name)
+
+    def eagerPartitionColumn(this) -> str | None:
+        """The column a limit inside an eager load counts per: each parent gets its own limit."""
+        return None
+
+    def eagerResults(this) -> Collection:
+        """query.get(), except that limit() and offset() in an eager load constraint apply per
+        parent, as Laravel 11 does with a row_number() window: with_({'posts': lambda q: q.latest().limit(3)})
+        gives every user their three latest posts, not three posts in all."""
+        query = this.query
+        base = query.query
+        partition = this.eagerPartitionColumn()
+        if partition is None or (base.limitValue is None and not base.offsetValue):
+            return query.get()
+        return _limitedPerParent(query, partition)
 
     def get(this, *columns: Any) -> Collection:
         return this.query.get(*columns)
@@ -302,6 +332,9 @@ class HasOneOrMany(Relation):
     def addEagerConstraints(this, models: Collection) -> None:
         this._resetWheres()
         this.query.whereIn(this.relatedClass.qualifyColumn(this.foreignKey()), _keysOf(models, this.localKey()))
+
+    def eagerPartitionColumn(this) -> str | None:
+        return this.relatedClass.qualifyColumn(this.foreignKey())
 
     def existenceQuery(this, parentClass: type["Model"]) -> "EloquentBuilder":
         query = this.relatedClass.query()
@@ -535,12 +568,90 @@ class BelongsToManyRelation(Relation):
         this._selectWithPivot()
         return this
 
-    def wherePivot(this, column: str, operator: Any = None, value: Any = None) -> "BelongsToManyRelation":
+    def wherePivot(this, column: str, operator: Any = None, value: Any = None, boolean: str = "and") -> "BelongsToManyRelation":
         """this.belongsToMany(Role).wherePivot('active', True): a condition on the pivot table."""
         arguments = (f"{this.table()}.{column}", operator) if value is None else (f"{this.table()}.{column}", operator, value)
-        this.query.where(*arguments)
-        this._remember("where", arguments, {})
+        method = "orWhere" if boolean == "or" else "where"
+        getattr(this.query, method)(*arguments)
+        this._remember(method, arguments, {})
         return this
+
+    def orWherePivot(this, column: str, operator: Any = None, value: Any = None) -> "BelongsToManyRelation":
+        return this.wherePivot(column, operator, value, "or")
+
+    def _pivotCondition(this, method: str, column: str, *arguments: Any) -> "BelongsToManyRelation":
+        qualified = (f"{this.table()}.{column}",) + arguments
+        getattr(this.query, method)(*qualified)
+        this._remember(method, qualified, {})
+        return this
+
+    def wherePivotIn(this, column: str, values: Any) -> "BelongsToManyRelation":
+        return this._pivotCondition("whereIn", column, list(values))
+
+    def orWherePivotIn(this, column: str, values: Any) -> "BelongsToManyRelation":
+        return this._pivotCondition("orWhereIn", column, list(values))
+
+    def wherePivotNotIn(this, column: str, values: Any) -> "BelongsToManyRelation":
+        return this._pivotCondition("whereNotIn", column, list(values))
+
+    def orWherePivotNotIn(this, column: str, values: Any) -> "BelongsToManyRelation":
+        return this._pivotCondition("orWhereNotIn", column, list(values))
+
+    def wherePivotNull(this, column: str) -> "BelongsToManyRelation":
+        return this._pivotCondition("whereNull", column)
+
+    def orWherePivotNull(this, column: str) -> "BelongsToManyRelation":
+        return this._pivotCondition("orWhereNull", column)
+
+    def wherePivotNotNull(this, column: str) -> "BelongsToManyRelation":
+        return this._pivotCondition("whereNotNull", column)
+
+    def orWherePivotNotNull(this, column: str) -> "BelongsToManyRelation":
+        return this._pivotCondition("orWhereNotNull", column)
+
+    def wherePivotBetween(this, column: str, values: Any) -> "BelongsToManyRelation":
+        return this._pivotCondition("whereBetween", column, list(values))
+
+    def orWherePivotBetween(this, column: str, values: Any) -> "BelongsToManyRelation":
+        return this._pivotCondition("orWhereBetween", column, list(values))
+
+    def wherePivotNotBetween(this, column: str, values: Any) -> "BelongsToManyRelation":
+        return this._pivotCondition("whereNotBetween", column, list(values))
+
+    def orWherePivotNotBetween(this, column: str, values: Any) -> "BelongsToManyRelation":
+        return this._pivotCondition("orWhereNotBetween", column, list(values))
+
+    def orderByPivot(this, column: str, direction: str = "asc") -> "BelongsToManyRelation":
+        return this._pivotCondition("orderBy", column, direction)
+
+    def withPivotValue(this, column: Any, value: Any = None) -> "BelongsToManyRelation":
+        """Filter by a pivot value and write it on every attach: this.belongsToMany(Role).withPivotValue('approved', 1)."""
+        values = column if isinstance(column, dict) else {column: value}
+        for key, item in values.items():
+            this.wherePivot(key, "=", item)
+        this.declaration.options.setdefault("pivotValues", {}).update(values)
+        return this
+
+    def using(this, pivotClass: type) -> "BelongsToManyRelation":
+        """Hydrate pivot rows as your own class: a Pivot subclass, or a Model subclass so its
+        casts, accessors and methods work. Writes through attach() fire its events."""
+        this.declaration.options["using"] = pivotClass
+        return this
+
+    def as_(this, accessor: str) -> "BelongsToManyRelation":
+        """Read the pivot as podcast.subscription instead of podcast.pivot ('as' is a Python keyword)."""
+        this.declaration.options["accessor"] = accessor
+        return this
+
+    def getPivotAccessor(this) -> str:
+        return this.declaration.options.get("accessor", "pivot")
+
+    def getPivotClass(this) -> type:
+        return this.declaration.options.get("using", Pivot)
+
+    def syncWithPivotValues(this, ids: Any, values: dict, detaching: bool = True) -> dict[str, list]:
+        """sync() with the same pivot values for every id."""
+        return this.sync({key: dict(values) for key in this._idsFrom(ids)}, detaching)
 
     def _selectWithPivot(this) -> None:
         relatedTable = this.relatedClass.getTable()
@@ -564,13 +675,28 @@ class BelongsToManyRelation(Relation):
         return query
 
     def _hydratePivot(this, results: Collection) -> Collection:
+        accessor = this.getPivotAccessor()
         for related in results:
             pivotAttributes = {}
             for key in list(related.attributes.keys()):
                 if key.startswith("pivot_"):
                     pivotAttributes[key[6:]] = related.attributes.pop(key)
-            related.pivot = Pivot(pivotAttributes)
+                    related.original.pop(key, None)
+            pivot = this._newPivot(pivotAttributes)
+            object.__setattr__(related, accessor, pivot)
+            if accessor != "pivot":
+                object.__setattr__(related, "pivot", pivot)
         return results
+
+    def _newPivot(this, attributes: dict[str, Any], exists: bool = True) -> Any:
+        from venomorm.model import Model
+
+        pivotClass = this.getPivotClass()
+        if isinstance(pivotClass, type) and issubclass(pivotClass, Model):
+            pivot = pivotClass._fromRow(attributes) if exists else pivotClass().forceFill(attributes)
+            object.__setattr__(pivot, "_pivotTable", this.table())
+            return pivot
+        return pivotClass(attributes)
 
     def get(this, *columns: Any) -> Collection:
         return this._hydratePivot(this.query.get(*columns))
@@ -586,7 +712,10 @@ class BelongsToManyRelation(Relation):
             constraint(this.query)
         if nested:
             this.query.with_(nested)
-        this.match(models, this.get(), name)
+        this.match(models, this._hydratePivot(this.eagerResults()), name)
+
+    def eagerPartitionColumn(this) -> str | None:
+        return f"{this.table()}.{this.foreignPivotKey()}"
 
     def match(this, models: Collection, results: Collection, name: str) -> None:
         grouped: dict[Any, Collection] = {}
@@ -618,13 +747,28 @@ class BelongsToManyRelation(Relation):
         stamp = now().strftime("%Y-%m-%d %H:%M:%S")
         for relatedId, extra in this._idsFrom(ids).items():
             row = {**this._morphPivotAttributes(), this.foreignPivotKey(): this.parent.getAttribute(this.parentKey()),
-                   this.relatedPivotKey(): relatedId, **(attributes or {}), **extra}
+                   this.relatedPivotKey(): relatedId, **this.declaration.options.get("pivotValues", {}),
+                   **(attributes or {}), **extra}
             if this.declaration.pivotTimestamps:
                 row.setdefault("created_at", stamp)
                 row.setdefault("updated_at", stamp)
             rows.append(row)
-        if rows:
-            this.relatedClass.getConnection().table(this.table()).insert(rows)
+        if not rows:
+            return
+        from venomorm.model import Model
+
+        pivotClass = this.getPivotClass()
+        if isinstance(pivotClass, type) and issubclass(pivotClass, Model):
+            # A pivot model: let its creating/created events and casts run for each row
+            for row in rows:
+                pivot = this._newPivot(row, exists=False)
+                if pivot._fireEvent("saving") is False or pivot._fireEvent("creating") is False:
+                    continue
+                this.relatedClass.getConnection().table(this.table()).insert(pivotClass._castForDatabase(dict(pivot.attributes)))
+                pivot._fireEvent("created")
+                pivot._fireEvent("saved")
+            return
+        this.relatedClass.getConnection().table(this.table()).insert(rows)
 
     def _morphPivotAttributes(this) -> dict[str, Any]:
         return {}
@@ -742,6 +886,9 @@ class HasManyThroughRelation(Relation):
         query.whereColumn(this._qualifiedFirstKey(), "=", parentClass.qualifyColumn(this.localKey()))
         return query
 
+    def eagerPartitionColumn(this) -> str | None:
+        return this._qualifiedFirstKey()
+
     def _takeThroughKey(this, results: Collection) -> dict[int, Any]:
         """Removes the helper column from each model, returning it by model identity."""
         keys: dict[int, Any] = {}
@@ -772,7 +919,7 @@ class HasManyThroughRelation(Relation):
             constraint(this.query)
         if nested:
             this.query.with_(nested)
-        results = this.query.get()
+        results = this.eagerResults()
         keys = this._takeThroughKey(results)
         grouped: dict[Any, Collection] = {}
         for related in results:
@@ -1082,3 +1229,33 @@ class MorphedByMany(MorphToMany):
 
     def __init__(this, related: Any, name: str, **options: Any) -> None:
         super().__init__(related, name, inverse=True, **options)
+
+
+def _limitedPerParent(query: "EloquentBuilder", partition: str) -> Collection:
+    """Run an eager query whose limit/offset count per parent: number the rows of each parent
+    with row_number() over (partition by ...) and keep the wanted slice."""
+    from venomorm.connection import Expression
+
+    query._applyGlobalScopes()
+    inner = query.query.clone()
+    limit, offset = inner.limitValue, inner.offsetValue or 0
+    inner.limitValue, inner.offsetValue = None, None
+    grammar = inner.grammar
+    orderSql = grammar.compileOrders(inner, inner.orders) if inner.orders else ""
+    inner.orders, inner.bindings["order"] = [], []
+    if not inner.columns:
+        inner.columns = [f"{query.modelClass.getTable()}.*"]
+    inner.columns = list(inner.columns) + [
+        Expression(f"row_number() over (partition by {grammar.wrap(partition)} {orderSql}) as {grammar.wrapValue('venomorm_row')}")]
+    outer = inner.newQuery()
+    outer.fromTable = Expression(f"({inner.toSql()}) as {grammar.wrapValue('venomorm_table')}")
+    outer.bindings["from"] = inner.getBindings()
+    upper = f" and {grammar.wrap('venomorm_row')} <= ?" if limit is not None else ""
+    outer.whereRaw(f"{grammar.wrap('venomorm_row')} > ?{upper}", [offset] + ([offset + limit] if limit is not None else []))
+    outer.orderBy("venomorm_row")
+    outer.rowProcessor = query.hydrate
+    results = outer.get()
+    for model in results:
+        model.attributes.pop("venomorm_row", None)
+        model.original.pop("venomorm_row", None)
+    return results

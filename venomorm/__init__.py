@@ -50,7 +50,7 @@ from venomorm.relations import (
 )
 from venomorm.schema import Blueprint, Schema
 from venomorm.scopes import GlobalScope
-from venomorm.seeding import Seeder
+from venomorm.seeding import Seeder, WithoutModelEvents
 
 __version__ = "0.0.5"
 
@@ -61,7 +61,7 @@ __all__ = [
     "DatabaseManager", "EloquentBuilder", "Expression", "Factory", "GlobalScope", "HasFactory", "HasMany", "HasManyThrough", "HasOne", "HasOneThrough", "HasUlids", "HasUuids", "HasVersion4Uuids", "orderedUuid", "ulid",
     "LazyLoadingViolationException", "LengthAwarePaginator", "MassAssignmentException", "MassPrunable", "MissingAttributeException", "MultipleRecordsFoundException", "Prunable", "QueryExecuted", "RecordsNotFoundException", "Blueprint", "Migration", "Migrator", "Model",
     "ModelNotFound", "MorphedByMany", "MorphMany", "MorphOne", "MorphTo", "MorphToMany", "Paginator", "Pivot",
-    "QueryException", "RelatedCollection", "Relation", "RelationNotFound", "Schema", "Scope", "Seeder", "Sequence", "SoftDeletes",
+    "QueryException", "RelatedCollection", "Relation", "RelationNotFound", "Schema", "Scope", "Seeder", "WithoutModelEvents", "Sequence", "SoftDeletes",
     "fake", "useDateClass",
     "useNow", "__version__",
 ]
