@@ -11,6 +11,34 @@ read and patched:
 
 ## [Unreleased]
 
+## [0.0.6] - 2026-12-10
+
+VenomORM stands on its own: everything below works in Flask, FastAPI, Django or a script, and the
+new `venomorm` command runs migrations, seeders and generators without Venom.
+
+### Added
+
+- The `venomorm` command: `migrate` and every `migrate:*` command, `db:seed`, `db:wipe`, `db:show`, `db:table`, `make:migration`, `make:model`, `make:seeder`, `make:factory`, `model:show`, `model:prune`, `model:types` and `schema:dump`. It reads the connection configuration from `--config module:attribute`, `VENOMORM_CONFIG`, `[tool.venomorm]` in pyproject.toml or a `database.py`.
+- Connections: one connection per thread (in-memory SQLite shared), reconnect after a lost connection outside a transaction, `DB.listen` with `QueryExecuted`, `DB.afterCommit`, `DB.disconnect`, `DB.reconnect`, `Connection.cursor`. SQLite `busy_timeout` (default 5000 ms), `journal_mode` and `synchronous`; MySQL `unix_socket` and `options`; PostgreSQL `sslmode`, `search_path` and `options`.
+- Strict mode: `Model.preventLazyLoading()`, `preventAccessingMissingAttributes()`, `shouldBeStrict()` and their violation handlers.
+- Global scopes: `GlobalScope` classes, `addGlobalScope`, the `booted` hook, `withoutGlobalScope`, `withoutGlobalScopes`, `withoutGlobalScopesExcept`. Scopes also apply to `lazyById`, `cursor`, `sole` and the other forwarded query methods.
+- Events: `trashed` (registered with `softDeleted`) and `replicating`; `withoutEvents`; `saveQuietly`, `deleteQuietly` and the other quiet methods; `afterCommit` observers; `touches` with `withoutTouching`.
+- `Prunable` and `MassPrunable`.
+- `HasUuids` (ordered UUIDv7), `HasVersion4Uuids` and `HasUlids`.
+- Casts: Enum classes, `CastsAttributes` and `CastsInboundAttributes` classes, `Castable`, `AsArrayObject`, `AsCollection`, `AsEnumCollection`, `AsEnumArrayObject`, `encrypted` casts, the `hashed` cast (`Pbkdf2Hasher` when no hasher is set), `withCasts` and `mergeCasts`.
+- Relationships: `has()` with dotted names, `whereRelation`, `whereDoesntHaveRelation`, `withWhereHas`, `whereBelongsTo`, `whereAttachedTo`, the morph queries (`whereHasMorph`, `whereMorphRelation`, `whereMorphedTo` and their forms), `withCount`, `withSum`, `withAvg`, `withMin`, `withMax`, `withExists`, `withAggregate`, `loadAggregate` and its forms. Constraints chained on a relationship declaration apply to every query it builds. `limit()` and `offset()` inside an eager load count per parent.
+- Pivots: `using()` pivot classes (a Model pivot gets its casts and events), `as_()`, `wherePivotIn`, `wherePivotNotIn`, `wherePivotNull`, `wherePivotNotNull`, `wherePivotBetween` and their `or` forms, `orderByPivot`, `withPivotValue`, `syncWithPivotValues`.
+- Model collections: `load`, `loadMissing`, `loadMorph`, `loadCount` and the other aggregates, `modelKeys`, `find`, `fresh`, `toQuery`, `except_`, `diff`, `intersect`, `makeHidden`, `makeVisible`, `appendAttributes`. Models gain `append`, `setAppends` and `getAppends`.
+- The query builder: JSON paths and `whereJsonContains`, `whereJsonContainsKey`, `whereJsonLength`; date conditions and `wherePast`, `whereFuture`, `whereToday` and their family; `whereFullText`, `whereLike`, `whereAny`, `whereAll`, `whereNone`, `whereNot`, `whereBetweenColumns`, `whereValueBetween`; `selectSub`, `fromSub`, `joinSub`, lateral joins, `insertUsing`, `updateFrom`; `sole`, `soleValue`, `implode`, `incrementEach`, `decrementEach`, `explain`, `toRawSql`, `inRandomOrder`, `lockWith`, `beforeQuery`.
+- Streaming: `chunkById`, `chunkByIdDesc`, `eachById`, `lazy`, `lazyById`, `lazyByIdDesc` and `cursor` return a `LazyCollection`. `cursorPaginate` with `CursorPaginator`; a model query with no order is ordered by its key.
+- Schema: timezone columns, `ulid`, `ulidMorphs`, `uuidMorphs`, `geometry`, `geography`, `storedAs`, `virtualAs`, `invisible`, `charset`, `collation`, `startingValue`, `fullText`, `spatialIndex`, `renameIndex`, and introspection (`getTables`, `getViews`, `getIndexes`, `getForeignKeys`, `hasIndex`, `whenTableHasColumn`). `schema:dump` and loading the dump on `migrate`.
+- Seeders: `callWith`, `callOnce`, `callSilent` parameters and `WithoutModelEvents`.
+
+### Changed
+
+- On SQLite, `change()`, `dropForeign`, `dropPrimary`, adding a foreign or primary key and dropping an indexed column now rebuild the table instead of raising or being skipped. Rows, indexes, triggers and views are kept.
+- Inside Venom, the encrypted casts use the app's `Crypt` and the hashed cast the app's `Hash`, and `Model.withoutEvents()` also keeps events away from the app's dispatcher.
+
 ## [0.0.5] - 2026-12-10
 
 ### Added
@@ -43,6 +71,9 @@ read and patched:
 
 The first release. The ORM.
 
-[Unreleased]: https://github.com/Laozofficial/venom-orm/compare/v0.0.2...0.x
+[Unreleased]: https://github.com/Laozofficial/venom-orm/compare/v0.0.6...0.x
+[0.0.6]: https://github.com/Laozofficial/venom-orm/compare/v0.0.5...v0.0.6
+[0.0.5]: https://github.com/Laozofficial/venom-orm/compare/v0.0.4...v0.0.5
+[0.0.4]: https://github.com/Laozofficial/venom-orm/compare/v0.0.2...v0.0.4
 [0.0.2]: https://github.com/Laozofficial/venom-orm/compare/v0.0.1...v0.0.2
 [0.0.1]: https://github.com/Laozofficial/venom-orm/releases/tag/v0.0.1

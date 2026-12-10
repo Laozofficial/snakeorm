@@ -43,11 +43,11 @@ class DeclaredColumn:
     def applyTo(this, blueprint: Any, name: str | None = None) -> Any:
         columnName = this.columnName or name
         method = getattr(blueprint, this.method)
-        if this.method in ("timestamps", "nullableTimestamps"):
+        if this.method in TABLE_WIDE_HELPERS:
             result = method(*this.arguments, **this.keywordArguments)
         elif this.method == "rememberToken":
             result = method()
-        elif this.method == "softDeletes":
+        elif this.method in ("softDeletes", "softDeletesTz"):
             result = method(columnName or "deleted_at", *this.arguments, **this.keywordArguments)
         else:
             arguments = list(this.arguments)
@@ -70,6 +70,9 @@ class DeclaredColumn:
 
 # Helpers Laravel lets you call without a name
 DEFAULT_NAMES = {"id": "id", "uuid": "uuid", "ulid": "ulid", "ipAddress": "ip_address", "macAddress": "mac_address"}
+
+# Helpers that add several columns and take no column name
+TABLE_WIDE_HELPERS = ("timestamps", "nullableTimestamps", "timestampsTz", "nullableTimestampsTz")
 
 
 def _helper(method: str):
@@ -109,3 +112,18 @@ softDeletes = _helper("softDeletes")
 rememberToken = _helper("rememberToken")
 morphs = _helper("morphs")
 nullableMorphs = _helper("nullableMorphs")
+uuidMorphs = _helper("uuidMorphs")
+nullableUuidMorphs = _helper("nullableUuidMorphs")
+ulidMorphs = _helper("ulidMorphs")
+nullableUlidMorphs = _helper("nullableUlidMorphs")
+ulid = _helper("ulid")
+foreignUuid = _helper("foreignUuid")
+foreignUlid = _helper("foreignUlid")
+timestampTz = _helper("timestampTz")
+timestampsTz = _helper("timestampsTz")
+nullableTimestampsTz = _helper("nullableTimestampsTz")
+softDeletesTz = _helper("softDeletesTz")
+dateTimeTz = _helper("dateTimeTz")
+timeTz = _helper("timeTz")
+geometry = _helper("geometry")
+geography = _helper("geography")

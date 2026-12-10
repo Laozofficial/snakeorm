@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "venom-orm"
-version = "0.0.5"
+version = "0.0.6"
 description = "Eloquent for Python: the VenomORM active record, query builder, schema builder and migrations behind Venom."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -38,6 +38,10 @@ faker = ["faker>=24"]
 venom = ["venom-framework>=0.0.1,<0.1"]
 dev = ["pytest>=8", "ruff>=0.6", "pymysql>=1.1", "psycopg[binary]>=3.1"]
 
+# The standalone console: `venomorm migrate`, `venomorm db:seed`, ... with no framework installed
+[project.scripts]
+venomorm = "venomorm.cli:main"
+
 # Venom discovers this provider, as Laravel discovers a package's providers from composer.json
 [project.entry-points."venom.providers"]
 venomorm = "venomorm.venom:DatabaseServiceProvider"
@@ -50,8 +54,15 @@ migrate = "venomorm.venom.commands:MigrateCommand"
 "migrate:refresh" = "venomorm.venom.commands:MigrateRefreshCommand"
 "migrate:fresh" = "venomorm.venom.commands:MigrateFreshCommand"
 "migrate:status" = "venomorm.venom.commands:MigrateStatusCommand"
+"migrate:install" = "venomorm.venom.commands:MigrateInstallCommand"
 "db:seed" = "venomorm.venom.commands:DbSeedCommand"
+"db:wipe" = "venomorm.venom.commands:DbWipeCommand"
+"db:show" = "venomorm.venom.commands:DbShowCommand"
+"db:table" = "venomorm.venom.commands:DbTableCommand"
+"model:show" = "venomorm.venom.commands:ModelShowCommand"
+"model:prune" = "venomorm.venom.commands:ModelPruneCommand"
 "model:types" = "venomorm.venom.commands:ModelTypesCommand"
+"schema:dump" = "venomorm.venom.commands:SchemaDumpCommand"
 
 [project.urls]
 Homepage = "https://github.com/Laozofficial/venom-orm"

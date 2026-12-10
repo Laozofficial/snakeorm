@@ -21,13 +21,14 @@ from __future__ import annotations
 
 import ast
 import datetime
+import contextvars
 import inspect
 import json
 import sys
 import textwrap
 from typing import Any, Callable, ClassVar, Iterable, TypeVar
 
-from venomorm.casts import castFromDatabase, castToDatabase, now
+from venomorm.casts import cachesObject, castFromDatabase, castToDatabase, now, resolveCaster
 from venomorm.collection import Collection
 from venomorm.connection import DB, Connection
 from venomorm.eloquent import EloquentBuilder
@@ -52,7 +53,14 @@ from venomorm.relations import (
 from venomorm.support import plural, snake
 
 EVENTS = ("retrieved", "creating", "created", "updating", "updated", "saving", "saved", "deleting", "deleted",
-          "restoring", "restored", "forceDeleting", "forceDeleted")
+          "trashed", "restoring", "restored", "forceDeleting", "forceDeleted", "replicating")
+
+# Events an afterCommit observer waits for: the ones that report a finished write.
+AFTER_EVENTS = {"created", "updated", "saved", "deleted", "trashed", "restored", "forceDeleted"}
+
+# Model.withoutEvents() and the *Quietly methods mute events for the current thread or task only.
+_eventsMuted: contextvars.ContextVar[bool] = contextvars.ContextVar("venomormEventsMuted", default=False)
+_touchesIgnored: contextvars.ContextVar[tuple] = contextvars.ContextVar("venomormTouchesIgnored", default=())
 
 
 class Scope:
@@ -148,14 +156,25 @@ class ModelMeta(type):
             if isinstance(attribute, Attribute)
         }
         cls._listeners = {}
+        cls._globalScopes = {}
+        cls._bootedClass = False
+        if name != "Model" and usesUniqueIds(cls):
+            # HasUuids / HasUlids come after Model in the bases, so set what they imply here,
+            # unless the class says otherwise itself
+            if "incrementing" not in namespace:
+                cls.incrementing = False
+            if "keyType" not in namespace:
+                cls.keyType = "string"
         return cls
 
     def __getattr__(cls, name: str) -> Any:
         if name.startswith("_") or name.startswith("scope"):
             raise AttributeError(name)
-        if name in EVENTS:
+        # trashed() is the instance check, so its event registers as softDeleted(), as in Laravel
+        event = "trashed" if name == "softDeleted" else name
+        if event in EVENTS:
             def register(callback: Callable[[Any], Any]) -> None:
-                cls._listeners.setdefault(name, []).append(callback)
+                cls._listeners.setdefault(event, []).append(callback)
             return register
         query = cls.query()
         target = getattr(query, name, None)
@@ -247,9 +266,15 @@ class Model(metaclass=ModelMeta):
     casts: ClassVar[dict[str, str]] = {}
     attributesDefault: ClassVar[dict[str, Any]] = {}
     alwaysLoad: ClassVar[list[str]] = []
+    globalScopes: ClassVar[list[Any]] = []
+    touches: ClassVar[list[str]] = []
     perPage: ClassVar[int] = 15
     _unguarded: ClassVar[bool] = False
     _preventsDiscarding: ClassVar[bool] = False
+    _preventsLazyLoading: ClassVar[bool] = False
+    _preventsAccessingMissing: ClassVar[bool] = False
+    _lazyLoadingViolationHandler: ClassVar[Callable[[Any, str], Any] | None] = None
+    _missingAttributeViolationHandler: ClassVar[Callable[[Any, str], Any] | None] = None
 
     _relationDeclarations: ClassVar[dict[str, RelationDeclaration]]
     _scopeDeclarations: ClassVar[dict[str, Scope]]
@@ -257,6 +282,7 @@ class Model(metaclass=ModelMeta):
     _listeners: ClassVar[dict[str, list[Callable]]]
 
     def __init__(this, attributes: dict[str, Any] | None = None) -> None:
+        type(this)._bootIfNotBooted()
         object.__setattr__(this, "attributes", dict(this.attributesDefault))
         object.__setattr__(this, "original", {})
         object.__setattr__(this, "relations", {})
@@ -309,8 +335,70 @@ class Model(metaclass=ModelMeta):
     def getQualifiedDeletedAtColumn(cls) -> str:
         return cls.qualifyColumn(cls.DELETED_AT)
 
+    # Booting and global scopes -----------------------------------------------
+
+    @classmethod
+    def _bootIfNotBooted(cls) -> None:
+        """Run booting() and booted() once per class, before its first query or instance, as
+        Laravel boots a model. Global scopes named in `globalScopes` are added here."""
+        if cls.__dict__.get("_bootedClass", False):
+            return
+        cls._bootedClass = True
+        _callClassHook(cls, "booting")
+        for scope in cls.globalScopes:
+            cls.addGlobalScope(scope)
+        _callClassHook(cls, "booted")
+
+    @classmethod
+    def booting(cls) -> None:
+        """Override to run code before the model boots."""
+
+    @classmethod
+    def booted(cls) -> None:
+        """Override to register global scopes and event callbacks once:
+            @classmethod
+            def booted(cls):
+                cls.addGlobalScope(AncientScope())
+                cls.creating(lambda user: ...)"""
+
+    @classmethod
+    def addGlobalScope(cls, scope: Any, implementation: Callable | None = None) -> Any:
+        """Apply a constraint to every query of this model:
+            Post.addGlobalScope(PublishedScope())          a GlobalScope with apply(builder, model)
+            Post.addGlobalScope(PublishedScope)            the class, instantiated for you
+            Post.addGlobalScope('published', lambda builder: builder.where('published', True))
+        Remove it from one query with withoutGlobalScope(PublishedScope) or ('published')."""
+        if "_globalScopes" not in cls.__dict__:
+            cls._globalScopes = {}
+        if isinstance(scope, str):
+            if implementation is None:
+                raise ValueError("addGlobalScope(name, callback) needs the callback.")
+            cls._globalScopes[scope] = implementation
+            return implementation
+        if isinstance(scope, type):
+            scope = scope()
+        if callable(scope) and not hasattr(scope, "apply"):
+            cls._globalScopes[f"closure:{id(scope)}"] = scope
+            return scope
+        cls._globalScopes[type(scope).__name__] = scope
+        return scope
+
+    @classmethod
+    def getGlobalScopes(cls) -> dict[str, Any]:
+        cls._bootIfNotBooted()
+        return dict(cls.__dict__.get("_globalScopes", {}))
+
+    @classmethod
+    def hasGlobalScope(cls, scope: Any) -> bool:
+        return scopeKey(scope) in cls.getGlobalScopes()
+
+    @classmethod
+    def getGlobalScope(cls, scope: Any) -> Any:
+        return cls.getGlobalScopes().get(scopeKey(scope))
+
     @classmethod
     def query(cls) -> EloquentBuilder:
+        cls._bootIfNotBooted()
         builder = EloquentBuilder(cls.getConnection().table(cls.getTable()), cls)
         if cls.alwaysLoad:
             builder.with_(*cls.alwaysLoad)
@@ -358,10 +446,15 @@ class Model(metaclass=ModelMeta):
     def observe(cls, observer: Any) -> None:
         """Register an observer object whose methods are named after events: created(model), deleting(model)..."""
         instance = observer() if isinstance(observer, type) else observer
+        waitsForCommit = bool(getattr(instance, "afterCommit", False))
         for event in EVENTS:
             handler = getattr(instance, event, None)
-            if callable(handler):
-                cls._listeners.setdefault(event, []).append(handler)
+            if not callable(handler):
+                continue
+            if waitsForCommit and event in AFTER_EVENTS:
+                # Laravel's ShouldHandleEventsAfterCommit: run once the surrounding transaction commits
+                handler = _afterCommitHandler(handler)
+            cls._listeners.setdefault(event, []).append(handler)
 
     @classmethod
     def _resolveModelName(cls, name: str) -> type["Model"]:
@@ -416,7 +509,11 @@ class Model(metaclass=ModelMeta):
         prepared = {}
         for key, value in values.items():
             castType = cls.getCasts().get(key)
-            prepared[key] = castToDatabase(value, castType) if castType else _plainForDatabase(value, cls.dateFormat)
+            stored = castToDatabase(value, castType, None, key) if castType else _plainForDatabase(value, cls.dateFormat)
+            if isinstance(stored, dict) and resolveCaster(castType) is not None:
+                prepared.update(stored)   # a value object cast spanning several columns
+            else:
+                prepared[key] = stored
         return prepared
 
     # Attribute access ------------------------------------------------------
@@ -430,9 +527,12 @@ class Model(metaclass=ModelMeta):
         relations = object.__getattribute__(this, "relations")
         if name in relations:
             return relations[name]
+        if resolveCaster(this._instanceCasts().get(name)) is not None:
+            # A value object cast may be built from other columns: address from line_one and line_two
+            return this._castAttribute(name, attributes.get(name))
         if name in type(this).columnTypes():
             # A column of the table that this instance has not loaded or set yet
-            return None
+            return this._missingAttribute(name)
         raise AttributeError(f"{type(this).__name__} has no attribute or relationship named \"{name}\".")
 
     def __setattr__(this, name: str, value: Any) -> None:
@@ -472,7 +572,23 @@ class Model(metaclass=ModelMeta):
             return this._castAttribute(key, this.attributes[key])
         if key in type(this)._relationDeclarations:
             return this._relationValue(key)
-        return this.relations.get(key, default)
+        if key in this.relations:
+            return this.relations[key]
+        if resolveCaster(this._instanceCasts().get(key)) is not None:
+            return this._castAttribute(key, this.attributes.get(key))
+        if key in type(this).columnTypes():
+            return this._missingAttribute(key, default)
+        return default
+
+    def _missingAttribute(this, key: str, default: Any = None) -> Any:
+        """A column this row was not loaded with: None, or an error in strict mode."""
+        if Model._preventsAccessingMissing and object.__getattribute__(this, "exists") and not this.__dict__.get("wasRecentlyCreated", False):
+            if Model._missingAttributeViolationHandler is not None:
+                return Model._missingAttributeViolationHandler(this, key)
+            from venomorm.exceptions import MissingAttributeException
+
+            raise MissingAttributeException(type(this).__name__, key)
+        return default
 
     def getRawAttribute(this, key: str, default: Any = None) -> Any:
         return this.attributes.get(key, default)
@@ -482,16 +598,25 @@ class Model(metaclass=ModelMeta):
         if accessor is not None:
             accessor.__set__(this, value)
             return this
+        castType = this._instanceCasts().get(key)
+        if castType is not None and resolveCaster(castType) is not None:
+            this._castObjects().pop(key, None)
+            this._storeCastResult(key, castToDatabase(value, castType, this, key), castType)
+            if cachesObject(castType, value):
+                this._castObjects()[key] = value
+            return this
         this.attributes[key] = this._castForDatabaseValue(key, value)
         return this
 
     def setRawAttributes(this, attributes: dict[str, Any], sync: bool = False) -> "Model":
         object.__setattr__(this, "attributes", dict(attributes))
+        object.__setattr__(this, "_castObjectCache", {})
         if sync:
             this.syncOriginal()
         return this
 
     def getAttributes(this) -> dict[str, Any]:
+        this._mergeCachedCasts()
         return {key: this._castAttribute(key, value) for key, value in this.attributes.items()}
 
     def getOriginal(this, key: str | None = None, default: Any = None) -> Any:
@@ -499,8 +624,57 @@ class Model(metaclass=ModelMeta):
             return dict(this.original)
         return this.original.get(key, default)
 
+    def _instanceCasts(this) -> dict[str, Any]:
+        extra = this.__dict__.get("_extraCasts")
+        return {**type(this).getCasts(), **extra} if extra else type(this).getCasts()
+
+    def mergeCasts(this, casts: dict[str, Any]) -> "Model":
+        """Casts for this instance only, on top of the model's: what withCasts() uses."""
+        object.__setattr__(this, "_extraCasts", {**this.__dict__.get("_extraCasts", {}), **casts})
+        return this
+
+    def hasCast(this, key: str, types: Any = None) -> bool:
+        castType = this._instanceCasts().get(key)
+        if castType is None:
+            return False
+        if types is None:
+            return True
+        wanted = [types] if isinstance(types, str) else list(types)
+        return isinstance(castType, str) and castType.partition(":")[0] in wanted
+
+    def _castObjects(this) -> dict[str, Any]:
+        cache = this.__dict__.get("_castObjectCache")
+        if cache is None:
+            cache = {}
+            object.__setattr__(this, "_castObjectCache", cache)
+        return cache
+
+    def _mergeCachedCasts(this) -> None:
+        """Write value objects and collections changed in place back into the attributes, so
+        user.options['theme'] = 'dark' is saved, as Laravel's class cast cache does."""
+        cache = this.__dict__.get("_castObjectCache")
+        if not cache:
+            return
+        casts = this._instanceCasts()
+        for key, value in list(cache.items()):
+            this._storeCastResult(key, castToDatabase(value, casts.get(key), this, key), casts.get(key))
+
+    def _storeCastResult(this, key: str, stored: Any, castType: Any) -> None:
+        if isinstance(stored, dict) and resolveCaster(castType) is not None:
+            this.attributes.update(stored)
+        else:
+            this.attributes[key] = stored
+
     def _castAttribute(this, key: str, value: Any) -> Any:
-        castType = type(this).getCasts().get(key)
+        castType = this._instanceCasts().get(key)
+        if castType is not None and resolveCaster(castType) is not None:
+            cache = this._castObjects()
+            if key in cache:
+                return cache[key]
+            result = castFromDatabase(value, castType, this, key)
+            if cachesObject(castType, result):
+                cache[key] = result
+            return result
         if castType:
             return castFromDatabase(value, castType)
         # SQLite hands timestamps back as text, MySQL and PostgreSQL as datetimes: both go through the cast
@@ -509,9 +683,9 @@ class Model(metaclass=ModelMeta):
         return value
 
     def _castForDatabaseValue(this, key: str, value: Any) -> Any:
-        castType = type(this).getCasts().get(key)
+        castType = this._instanceCasts().get(key)
         if castType:
-            return castToDatabase(value, castType)
+            return castToDatabase(value, castType, this, key)
         return _plainForDatabase(value, this.dateFormat)
 
     # Mass assignment -------------------------------------------------------
@@ -561,6 +735,50 @@ class Model(metaclass=ModelMeta):
     def preventSilentlyDiscardingAttributes(value: bool = True) -> None:
         """Raise MassAssignmentException for a key fill() would otherwise leave out."""
         Model._preventsDiscarding = value
+
+    @staticmethod
+    def preventLazyLoading(value: bool = True) -> None:
+        """Raise LazyLoadingViolationException when a relation of a model that came back with
+        others is loaded lazily: the N+1 query that with_() would have avoided. A model fetched
+        on its own may still load lazily, as in Laravel. Turn it on outside production:
+            Model.preventLazyLoading(not isProduction)"""
+        Model._preventsLazyLoading = value
+
+    @staticmethod
+    def preventAccessingMissingAttributes(value: bool = True) -> None:
+        """Raise MissingAttributeException when reading a column a saved row was not selected
+        with, instead of quietly returning None."""
+        Model._preventsAccessingMissing = value
+
+    @staticmethod
+    def shouldBeStrict(value: bool = True) -> None:
+        """All three protections at once: lazy loading, discarded attributes, missing attributes."""
+        Model.preventLazyLoading(value)
+        Model.preventSilentlyDiscardingAttributes(value)
+        Model.preventAccessingMissingAttributes(value)
+
+    @staticmethod
+    def preventsLazyLoading() -> bool:
+        return Model._preventsLazyLoading
+
+    @staticmethod
+    def preventsSilentlyDiscardingAttributes() -> bool:
+        return Model._preventsDiscarding
+
+    @staticmethod
+    def preventsAccessingMissingAttributes() -> bool:
+        return Model._preventsAccessingMissing
+
+    @staticmethod
+    def handleLazyLoadingViolationUsing(callback: Callable[[Any, str], Any] | None) -> None:
+        """Report instead of raising: callback(model, relationName). Its return value is used as the
+        relation's value when it is not None; otherwise the relation is loaded as usual."""
+        Model._lazyLoadingViolationHandler = callback
+
+    @staticmethod
+    def handleMissingAttributeViolationUsing(callback: Callable[[Any, str], Any] | None) -> None:
+        """callback(model, key) runs instead of raising; what it returns is the attribute's value."""
+        Model._missingAttributeViolationHandler = callback
 
     def forceFill(this, attributes: dict[str, Any]) -> "Model":
         for key, value in attributes.items():
@@ -645,6 +863,7 @@ class Model(metaclass=ModelMeta):
     # Dirty tracking ----------------------------------------------------------
 
     def getDirty(this) -> dict[str, Any]:
+        this._mergeCachedCasts()
         return {key: value for key, value in this.attributes.items() if key not in this.original or this.original[key] != value}
 
     def isDirty(this, *keys: str) -> bool:
@@ -664,6 +883,7 @@ class Model(metaclass=ModelMeta):
         return dict(this.__dict__.get("_changes", {}))
 
     def syncOriginal(this) -> "Model":
+        this._mergeCachedCasts()
         object.__setattr__(this, "original", dict(this.attributes))
         return this
 
@@ -681,6 +901,9 @@ class Model(metaclass=ModelMeta):
 
     @classmethod
     def resolveRouteBinding(cls, value: Any, field: str | None = None) -> "Model | None":
+        column = field or cls.getRouteKeyName()
+        if usesUniqueIds(cls) and column in cls().uniqueIds() and not cls().isValidUniqueId(value):
+            return None   # a malformed uuid or ulid is a 404, never a database error
         return cls.query().where(cls.qualifyColumn(field or cls.getRouteKeyName()), "=", value).first()
 
     # Persistence -----------------------------------------------------------
@@ -694,18 +917,84 @@ class Model(metaclass=ModelMeta):
             saved = this._performInsert()
         if saved:
             this._fireEvent("saved")
+            if type(this).touches and not Model.isIgnoringTouch(type(this)):
+                this.touchOwners()
             this.syncOriginal()
         return saved
 
     def saveQuietly(this) -> bool:
-        listeners = type(this)._listeners
-        type(this)._listeners = {}
+        return Model.withoutEvents(this.save)
+
+    def updateQuietly(this, attributes: dict[str, Any] | None = None) -> bool:
+        return Model.withoutEvents(lambda: this.update(attributes))
+
+    def deleteQuietly(this) -> bool | None:
+        return Model.withoutEvents(this.delete)
+
+    def forceDeleteQuietly(this) -> bool | None:
+        return Model.withoutEvents(this.forceDelete)
+
+    def restoreQuietly(this) -> bool:
+        return Model.withoutEvents(this.restore)
+
+    def touchQuietly(this, attribute: str | None = None) -> bool:
+        return Model.withoutEvents(lambda: this.touch(attribute))
+
+    def incrementQuietly(this, column: str, amount: int | float = 1, extra: dict | None = None) -> int:
+        return Model.withoutEvents(lambda: this.increment(column, amount, extra))
+
+    def decrementQuietly(this, column: str, amount: int | float = 1, extra: dict | None = None) -> int:
+        return Model.withoutEvents(lambda: this.decrement(column, amount, extra))
+
+    @staticmethod
+    def withoutEvents(callback: Callable[[], Any]) -> Any:
+        """Run callback with every model event muted (listeners, observers and on* hooks),
+        for this thread or task only: Model.withoutEvents(lambda: User.factory().count(50).create())"""
+        token = _eventsMuted.set(True)
         try:
-            return this.save()
+            return callback()
         finally:
-            type(this)._listeners = listeners
+            _eventsMuted.reset(token)
+
+    # Touching owners ---------------------------------------------------------
+
+    def touchOwners(this) -> None:
+        """Update the timestamps of the relations named in `touches`, as Laravel's $touches."""
+        for name in type(this).touches:
+            if name not in type(this)._relationDeclarations:
+                continue
+            related = this.getAttribute(name)
+            if related is None:
+                continue
+            owners = related if isinstance(related, Collection) else [related]
+            for owner in owners:
+                if isinstance(owner, Model) and not Model.isIgnoringTouch(type(owner)):
+                    owner.touch()
+                    owner.touchOwners()
+
+    @staticmethod
+    def withoutTouching(callback: Callable[[], Any]) -> Any:
+        """Saves inside callback do not touch any owner's timestamps."""
+        return Model.withoutTouchingOn([Model], callback)
+
+    @staticmethod
+    def withoutTouchingOn(models: list[type], callback: Callable[[], Any]) -> Any:
+        token = _touchesIgnored.set(_touchesIgnored.get() + tuple(models))
+        try:
+            return callback()
+        finally:
+            _touchesIgnored.reset(token)
+
+    @staticmethod
+    def isIgnoringTouch(modelClass: type | None = None) -> bool:
+        ignored = _touchesIgnored.get()
+        if not ignored:
+            return False
+        return any(modelClass is None or issubclass(modelClass, candidate) for candidate in ignored)
 
     def _performInsert(this) -> bool:
+        if usesUniqueIds(type(this)):
+            this.setUniqueIds()
         if this._fireEvent("creating") is False:
             return False
         if this.timestamps:
@@ -744,7 +1033,10 @@ class Model(metaclass=ModelMeta):
         return this.original.get(this.primaryKey, this.getKey())
 
     def _newQueryWithoutScopes(this) -> EloquentBuilder:
-        return EloquentBuilder(type(this).getConnection().table(type(this).getTable()), type(this)).withoutGlobalScope("softDeletes")
+        return EloquentBuilder(type(this).getConnection().table(type(this).getTable()), type(this)).withoutGlobalScopes()
+
+    def newQueryWithoutScopes(this) -> EloquentBuilder:
+        return this._newQueryWithoutScopes()
 
     def update(this, attributes: dict[str, Any] | None = None) -> bool:
         if not this.exists:
@@ -763,7 +1055,11 @@ class Model(metaclass=ModelMeta):
     def decrement(this, column: str, amount: int | float = 1, extra: dict | None = None) -> int:
         return this.increment(column, -amount, extra)
 
-    def touch(this) -> bool:
+    def touch(this, attribute: str | None = None) -> bool:
+        """Set updated_at (or the given timestamp column) to now and save."""
+        if attribute is not None:
+            this.attributes[attribute] = now().strftime(this.dateFormat)
+            return this.save()
         if not this.timestamps or not this.UPDATED_AT:
             return False
         this.attributes[this.UPDATED_AT] = now().strftime(this.dateFormat)
@@ -783,6 +1079,10 @@ class Model(metaclass=ModelMeta):
         else:
             this._newQueryWithoutScopes().query.where(this.primaryKey, "=", this.getKey()).delete()
             object.__setattr__(this, "exists", False)
+        if type(this).touches and not Model.isIgnoringTouch(type(this)):
+            this.touchOwners()
+        if this.usesSoftDeletes():
+            this._fireEvent("trashed")
         this._fireEvent("deleted")
         return True
 
@@ -821,14 +1121,23 @@ class Model(metaclass=ModelMeta):
         if fresh is not None:
             object.__setattr__(this, "attributes", dict(fresh.attributes))
             object.__setattr__(this, "relations", {})
+            object.__setattr__(this, "_castObjectCache", {})
             this.syncOriginal()
         return this
 
     def replicate(this, exclude: Iterable[str] = ()) -> "Model":
+        """An unsaved copy without the key and timestamps. Fires `replicating` on the copy."""
         skipped = set(exclude) | {this.primaryKey, this.CREATED_AT, this.UPDATED_AT, this.DELETED_AT}
+        if usesUniqueIds(type(this)):
+            skipped |= set(this.uniqueIds())
         copy = type(this)()
         copy.forceFill({key: value for key, value in this.attributes.items() if key not in skipped})
+        object.__setattr__(copy, "relations", dict(this.relations))
+        copy._fireEvent("replicating")
         return copy
+
+    def replicateQuietly(this, exclude: Iterable[str] = ()) -> "Model":
+        return Model.withoutEvents(lambda: this.replicate(exclude))
 
     def is_(this, other: Any) -> bool:
         """Laravel's is(); `is` is a Python keyword."""
@@ -924,6 +1233,14 @@ class Model(metaclass=ModelMeta):
     def _relationValue(this, name: str) -> Any:
         if name in this.relations:
             return this.relations[name]
+        if this.__dict__.get("_preventsLazyLoading") and Model._preventsLazyLoading:
+            if Model._lazyLoadingViolationHandler is None:
+                from venomorm.exceptions import LazyLoadingViolationException
+
+                raise LazyLoadingViolationException(type(this).__name__, name)
+            handled = Model._lazyLoadingViolationHandler(this, name)
+            if handled is not None:
+                return handled
         relation = type(this)._relationDeclarations[name].bind(this)
         value = relation.getResults()
         this.setRelation(name, value)
@@ -966,11 +1283,31 @@ class Model(metaclass=ModelMeta):
         missing = [name for name in relations if not this.relationLoaded(name.split(".")[0])]
         return this.load(*missing) if missing else this
 
-    def loadCount(this, *relations: str) -> "Model":
-        counted = type(this).query().withCount(*relations).where(this.primaryKey, "=", this.getKey()).first()
-        for name in relations:
-            alias = f"{name}_count"
-            this.attributes[alias] = counted.attributes.get(alias) if counted else 0
+    def loadAggregate(this, relations: Any, column: str, function: str) -> "Model":
+        """Fill in an aggregate of a relation on a model already in hand: post.loadSum('comments', 'votes')."""
+        Collection([this]).loadAggregate(relations, column, function)
+        return this
+
+    def loadCount(this, *relations: Any) -> "Model":
+        for relation in relations:
+            this.loadAggregate(relation, "*", "count")
+        return this
+
+    def loadSum(this, relations: Any, column: str) -> "Model":
+        return this.loadAggregate(relations, column, "sum")
+
+    def loadAvg(this, relations: Any, column: str) -> "Model":
+        return this.loadAggregate(relations, column, "avg")
+
+    def loadMin(this, relations: Any, column: str) -> "Model":
+        return this.loadAggregate(relations, column, "min")
+
+    def loadMax(this, relations: Any, column: str) -> "Model":
+        return this.loadAggregate(relations, column, "max")
+
+    def loadExists(this, *relations: Any) -> "Model":
+        for relation in relations:
+            this.loadAggregate(relation, "*", "exists")
         return this
 
     # Serialisation -----------------------------------------------------------
@@ -983,7 +1320,7 @@ class Model(metaclass=ModelMeta):
             if key in this.hidden:
                 continue
             data[key] = _serialisable(this._castAttribute(key, value))
-        for key in this.appends:
+        for key in this.getAppends():
             data[key] = _serialisable(this.getAttribute(key))
         for name, value in this.relations.items():
             if name in this.hidden:
@@ -1009,6 +1346,20 @@ class Model(metaclass=ModelMeta):
     def only(this, *keys: str) -> dict[str, Any]:
         return {key: this.getAttribute(key) for key in keys}
 
+    def append(this, *attributes: Any) -> "Model":
+        """Add accessors to this model's serialised output: user.append('initials').toDict()."""
+        names = [name for group in attributes for name in ([group] if isinstance(group, str) else group)]
+        current = list(this.__dict__.get("_appends", type(this).appends))
+        object.__setattr__(this, "_appends", current + [name for name in names if name not in current])
+        return this
+
+    def setAppends(this, attributes: list[str]) -> "Model":
+        object.__setattr__(this, "_appends", list(attributes))
+        return this
+
+    def getAppends(this) -> list[str]:
+        return list(this.__dict__.get("_appends", type(this).appends))
+
     def makeHidden(this, *keys: str) -> "Model":
         object.__setattr__(this, "hidden", list(this.hidden) + list(keys))
         return this
@@ -1029,6 +1380,8 @@ class Model(metaclass=ModelMeta):
     # Events --------------------------------------------------------------------
 
     def _fireEvent(this, event: str) -> Any:
+        if _eventsMuted.get():
+            return True
         for listener in type(this)._listeners.get(event, []):
             if listener(this) is False:
                 return False
@@ -1103,3 +1456,38 @@ def _castForColumnType(columnType: str) -> str | None:
     if columnType.startswith(("datetime", "timestamp")):
         return "datetime"
     return None
+
+
+def scopeKey(scope: Any) -> str:
+    """The name a global scope is stored under: its class name, or the name it was given."""
+    if isinstance(scope, str):
+        return scope
+    if scope is SoftDeletes:
+        return "softDeletes"
+    if isinstance(scope, type):
+        return scope.__name__
+    if callable(scope) and not hasattr(scope, "apply"):
+        return f"closure:{id(scope)}"
+    return type(scope).__name__
+
+
+def _callClassHook(cls: type, name: str) -> None:
+    """booting / booted may be written with or without @classmethod."""
+    hook = inspect.getattr_static(cls, name, None)
+    if isinstance(hook, (classmethod, staticmethod)):
+        getattr(cls, name)()
+    elif inspect.isfunction(hook):
+        hook(cls)
+
+
+def _afterCommitHandler(handler: Callable[[Any], Any]) -> Callable[[Any], Any]:
+    def waitForCommit(model: Any) -> None:
+        type(model).getConnection().afterCommit(lambda: handler(model))
+
+    return waitForCommit
+
+
+def usesUniqueIds(cls: type) -> bool:
+    """True for a model using HasUuids, HasVersion4Uuids or HasUlids. Read from the class
+    dictionaries, because an unknown class attribute on a model starts a query."""
+    return any(base.__dict__.get("usesUniqueIds", False) for base in cls.__mro__)

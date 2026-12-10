@@ -296,6 +296,161 @@ class Collection(list[T]):
 
     # Output --------------------------------------------------------------
 
+    # Models ----------------------------------------------------------------
+    # What Laravel's Eloquent\Collection adds: these expect a collection of models.
+
+    def _modelClass(this) -> Any:
+        for item in this:
+            if hasattr(item, "getKey") and hasattr(type(item), "query"):
+                return type(item)
+        return None
+
+    def load(this, *relations: Any) -> "Collection":
+        """Eager load relations on models already fetched: posts.load('author', 'comments')."""
+        modelClass = this._modelClass()
+        if modelClass is not None and relations:
+            modelClass.query().with_(*relations).eagerLoadRelations(this)
+        return this
+
+    def loadMissing(this, *relations: Any) -> "Collection":
+        """load() only the relations some model in the collection has not loaded yet."""
+        missing = []
+        for relation in relations:
+            name = relation if isinstance(relation, str) else next(iter(relation))
+            if any(not item.relationLoaded(name.split(".")[0]) for item in this):
+                missing.append(relation)
+        return this.load(*missing) if missing else this
+
+    def loadAggregate(this, relations: Any, column: str, function: str) -> "Collection":
+        """One query for every model: posts.loadSum('comments', 'votes') fills comments_sum_votes."""
+        modelClass = this._modelClass()
+        if modelClass is None:
+            return this
+        from venomorm.eloquent import _relationItems
+
+        keyName = modelClass().getKeyName()
+        keys = [item.getKey() for item in this if item.getKey() is not None]
+        if not keys:
+            return this
+        aliases = [alias for _, alias, _ in _relationItems(relations, column, function)]
+        rows = modelClass.query().withoutGlobalScope("softDeletes").select(f"{modelClass.getTable()}.{keyName}") \
+            .withAggregate(relations, column, function).whereIn(f"{modelClass.getTable()}.{keyName}", keys).get()
+        found = {row.getKey(): row for row in rows}
+        for item in this:
+            row = found.get(item.getKey())
+            for alias in aliases:
+                value = row.attributes.get(alias) if row is not None else None
+                item.attributes[alias] = value
+                item.original[alias] = value
+        return this
+
+    def loadCount(this, *relations: Any) -> "Collection":
+        for relation in relations:
+            this.loadAggregate(relation, "*", "count")
+        return this
+
+    def loadSum(this, relations: Any, column: str) -> "Collection":
+        return this.loadAggregate(relations, column, "sum")
+
+    def loadAvg(this, relations: Any, column: str) -> "Collection":
+        return this.loadAggregate(relations, column, "avg")
+
+    def loadMin(this, relations: Any, column: str) -> "Collection":
+        return this.loadAggregate(relations, column, "min")
+
+    def loadMax(this, relations: Any, column: str) -> "Collection":
+        return this.loadAggregate(relations, column, "max")
+
+    def loadExists(this, *relations: Any) -> "Collection":
+        for relation in relations:
+            this.loadAggregate(relation, "*", "exists")
+        return this
+
+    def loadMorph(this, relation: str, relations: dict) -> "Collection":
+        """For a morphTo: load different relations per related type.
+        activities.loadMorph('subject', {Post: ['author'], Video: ['channel']})"""
+        groups: dict[Any, list] = {}
+        for item in this:
+            related = item.getAttribute(relation)
+            if related is not None:
+                groups.setdefault(type(related), []).append(related)
+        for relatedClass, models in groups.items():
+            wanted = relations.get(relatedClass) or relations.get(relatedClass.__name__)
+            if wanted:
+                Collection(models).load(*([wanted] if isinstance(wanted, str) else wanted))
+        return this
+
+    def modelKeys(this) -> list:
+        return [item.getKey() for item in this]
+
+    def find(this, key: Any, default: Any = None) -> Any:
+        """The model with this primary key (or a model instance's key); a list of keys gives a collection."""
+        if isinstance(key, (list, tuple, set, Collection)):
+            wanted = {k.getKey() if hasattr(k, "getKey") else k for k in key}
+            return Collection([item for item in this if item.getKey() in wanted])
+        wanted = key.getKey() if hasattr(key, "getKey") else key
+        for item in this:
+            if item.getKey() == wanted:
+                return item
+        return default
+
+    def fresh(this, *relations: Any) -> "Collection":
+        """The same models read again from the database, in the same order; deleted ones drop out."""
+        modelClass = this._modelClass()
+        if modelClass is None:
+            return Collection([])
+        keyName = modelClass().getKeyName()
+        query = modelClass.query()
+        if relations:
+            query = query.with_(*relations)
+        found = {model.getKey(): model for model in query.whereIn(keyName, this.modelKeys()).get()}
+        return Collection([found[item.getKey()] for item in this if item.getKey() in found])
+
+    def toQuery(this) -> Any:
+        """A query for exactly these models: users.toQuery().update({'status': 'Administrator'})."""
+        modelClass = this._modelClass()
+        if modelClass is None:
+            raise ValueError("toQuery() needs a collection of models.")
+        keyName = modelClass().getKeyName()
+        return modelClass.query().whereIn(f"{modelClass.getTable()}.{keyName}", this.modelKeys())
+
+    def except_(this, keys: Iterable[Any]) -> "Collection":
+        """Every model except those with these primary keys."""
+        unwanted = {key.getKey() if hasattr(key, "getKey") else key for key in keys}
+        return Collection([item for item in this if item.getKey() not in unwanted])
+
+    def diff(this, items: Iterable[Any]) -> "Collection":
+        """Items not in `items`; models compare by key, everything else by value."""
+        others = list(items)
+        if this._modelClass() is not None:
+            otherKeys = {item.getKey() for item in others}
+            return Collection([item for item in this if item.getKey() not in otherKeys])
+        return Collection([item for item in this if item not in others])
+
+    def intersect(this, items: Iterable[Any]) -> "Collection":
+        others = list(items)
+        if this._modelClass() is not None:
+            otherKeys = {item.getKey() for item in others}
+            return Collection([item for item in this if item.getKey() in otherKeys])
+        return Collection([item for item in this if item in others])
+
+    def makeHidden(this, *attributes: Any) -> "Collection":
+        for item in this:
+            item.makeHidden(*attributes)
+        return this
+
+    def makeVisible(this, *attributes: Any) -> "Collection":
+        for item in this:
+            item.makeVisible(*attributes)
+        return this
+
+    def appendAttributes(this, *attributes: Any) -> "Collection":
+        """Laravel's Eloquent Collection append(): add accessors to every model's serialised output.
+        Named appendAttributes so list.append keeps its meaning."""
+        for item in this:
+            item.append(*attributes)
+        return this
+
     def toDict(this) -> list | dict:
         def convert(item: Any) -> Any:
             if hasattr(item, "toDict"):

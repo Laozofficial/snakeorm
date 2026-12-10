@@ -33,6 +33,8 @@ from typing import Any, ClassVar
 
 from venomorm.schema.builder import Schema, SchemaBuilder
 
+MORPH_HELPERS = ("morphs", "nullableMorphs", "uuidMorphs", "nullableUuidMorphs", "ulidMorphs", "nullableUlidMorphs")
+
 
 class Migration:
     connection: ClassVar[str | None] = None
@@ -81,12 +83,16 @@ class Migration:
         for key, item in items:
             if not isinstance(item, DeclaredColumn):
                 continue
-            if item.method in ("timestamps", "nullableTimestamps"):
+            if item.method in ("timestamps", "nullableTimestamps", "timestampsTz", "nullableTimestampsTz"):
                 names.extend(["created_at", "updated_at"])
             elif item.method == "rememberToken":
                 names.append("remember_token")
-            elif item.method == "softDeletes":
+            elif item.method in ("softDeletes", "softDeletesTz"):
                 names.append(item.columnName or key or "deleted_at")
+            elif item.method in MORPH_HELPERS:
+                positional = item.arguments[0] if item.arguments and isinstance(item.arguments[0], str) else None
+                morphName = item.columnName or positional or key
+                names.extend([f"{morphName}_type", f"{morphName}_id"])
             else:
                 positional = item.arguments[0] if item.arguments and isinstance(item.arguments[0], str) else None
                 names.append(item.columnName or key or positional)
