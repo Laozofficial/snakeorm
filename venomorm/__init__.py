@@ -36,13 +36,14 @@ from venomorm.relations import (
     Relation,
 )
 from venomorm.schema import Blueprint, Schema
+from venomorm.scopes import GlobalScope
 from venomorm.seeding import Seeder
 
 __version__ = "0.0.5"
 
 __all__ = [
     "Attribute", "BelongsTo", "BelongsToMany", "Builder", "Collection", "Connection", "CrossJoinSequence", "DB",
-    "DatabaseManager", "EloquentBuilder", "Expression", "Factory", "HasFactory", "HasMany", "HasManyThrough", "HasOne", "HasOneThrough",
+    "DatabaseManager", "EloquentBuilder", "Expression", "Factory", "GlobalScope", "HasFactory", "HasMany", "HasManyThrough", "HasOne", "HasOneThrough",
     "LazyLoadingViolationException", "LengthAwarePaginator", "MassAssignmentException", "MassPrunable", "MissingAttributeException", "MultipleRecordsFoundException", "Prunable", "QueryExecuted", "RecordsNotFoundException", "Blueprint", "Migration", "Migrator", "Model",
     "ModelNotFound", "MorphedByMany", "MorphMany", "MorphOne", "MorphTo", "MorphToMany", "Paginator", "Pivot",
     "QueryException", "RelatedCollection", "Relation", "RelationNotFound", "Schema", "Scope", "Seeder", "Sequence", "SoftDeletes",

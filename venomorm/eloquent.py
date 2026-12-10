@@ -31,8 +31,12 @@ class EloquentBuilder:
         this.query = query
         this.modelClass = modelClass
         this.eagerLoad: dict[str, Callable | None] = {}
-        this.withoutGlobalScopes: set[str] = set()
+        this._removedScopes: set[str] = set()
+        this._existsAliases: set[str] = set()
         this.query.rowProcessor = this.hydrate
+        if hasattr(this.query, "beforeQuery"):
+            # Global scopes apply when the SQL is compiled, so every forwarded method sees them
+            this.query.beforeQuery(this._applyScopesTo)
 
     # Forwarding ------------------------------------------------------------
 
@@ -68,7 +72,17 @@ class EloquentBuilder:
     # Hydration -------------------------------------------------------------
 
     def hydrate(this, rows: list[dict[str, Any]]) -> Collection:
+        if this._existsAliases:
+            # SQLite and MySQL answer exists() with 1 or 0; withExists promises a bool.
+            rows = [{key: (bool(value) if key in this._existsAliases and value is not None else value)
+                     for key, value in row.items()} for row in rows]
         models = Collection([this.modelClass._fromRow(row) for row in rows])
+        if len(models) > 1:
+            from venomorm.model import Model
+
+            if Model._preventsLazyLoading:
+                for model in models:
+                    model.__dict__["_preventsLazyLoading"] = True
         if models and this.eagerLoad:
             this.eagerLoadRelations(models)
         return models
@@ -115,38 +129,70 @@ class EloquentBuilder:
             this.eagerLoad.setdefault(prefix, None)
         this.eagerLoad[name] = constraint
 
-    def withCount(this, *relations: Any) -> "EloquentBuilder":
+    def withAggregate(this, relations: Any, column: str, function: str) -> "EloquentBuilder":
+        """Add a subquery column per relation: withAggregate('orders', 'price', 'sum') selects
+        orders_sum_price. withCount, withSum, withAvg, withMin, withMax and withExists use it.
+        `relations` is a name, 'name as alias', a list of those, or {name: constraint}."""
         from venomorm.connection import Expression
 
         if not this.query.columns:
             this.query.columns = [this.modelClass.getTable() + ".*"]
+        for name, alias, constraint in _relationItems(relations, column, function):
+            relationObject = this.modelClass._relationFor(name)
+            if relationObject is None:
+                raise RelationNotFound(this.modelClass.__name__, name)
+            related = relationObject.existenceQueryWithConstraints(this.modelClass)
+            related._applyGlobalScopes()
+            subquery = related.query
+            if function == "exists":
+                subquery.columns = [Expression("1")]
+            elif function == "count":
+                subquery.columns = [Expression("count(*)" if column == "*" else f"count({subquery.grammar.wrap(column)})")]
+            else:
+                subquery.columns = [Expression(f"{function}({subquery.grammar.wrap(_qualified(column, related))})")]
+            if constraint is not None:
+                constraint(subquery)
+            # An orderBy in the relationship means nothing to an aggregate, and PostgreSQL refuses it.
+            subquery.orders, subquery.bindings["order"] = [], []
+            sql = f"exists({subquery.toSql()})" if function == "exists" else f"({subquery.toSql()})"
+            this.query.columns.append(Expression(f"{sql} as {this.query.grammar.wrapValue(alias)}"))
+            this.query.bindings["select"] += subquery.getBindings()
+            if function == "exists":
+                this._existsAliases.add(alias)
+        return this
+
+    def withCount(this, *relations: Any) -> "EloquentBuilder":
         for relation in relations:
-            items = relation.items() if isinstance(relation, dict) else [(relation, None)]
-            for name, constraint in items:
-                alias = name
-                if " as " in name:
-                    name, alias = [part.strip() for part in name.split(" as ")]
-                else:
-                    alias = f"{snake(name)}_count"  # as Laravel names it: thickVolumes -> thick_volumes_count
-                relationObject = this.modelClass._relationFor(name)
-                if relationObject is None:
-                    raise RelationNotFound(this.modelClass.__name__, name)
-                related = relationObject.existenceQueryWithConstraints(this.modelClass)
-                related._applyGlobalScopes()
-                subquery = related.query
-                subquery.columns = [Expression("count(*)")]
-                if constraint is not None:
-                    constraint(subquery)
-                # An orderBy in the relationship means nothing to a count, and PostgreSQL refuses it.
-                subquery.orders, subquery.bindings["order"] = [], []
-                this.query.columns.append(Expression(f"({subquery.toSql()}) as {this.query.grammar.wrapValue(alias)}"))
-                this.query.bindings["select"] += subquery.getBindings()
+            this.withAggregate(relation, "*", "count")
+        return this
+
+    def withSum(this, relations: Any, column: str) -> "EloquentBuilder":
+        return this.withAggregate(relations, column, "sum")
+
+    def withAvg(this, relations: Any, column: str) -> "EloquentBuilder":
+        return this.withAggregate(relations, column, "avg")
+
+    def withMin(this, relations: Any, column: str) -> "EloquentBuilder":
+        return this.withAggregate(relations, column, "min")
+
+    def withMax(this, relations: Any, column: str) -> "EloquentBuilder":
+        return this.withAggregate(relations, column, "max")
+
+    def withExists(this, *relations: Any) -> "EloquentBuilder":
+        for relation in relations:
+            this.withAggregate(relation, "*", "exists")
         return this
 
     # Relationship existence ------------------------------------------------
 
     def has(this, relation: str, operator: str = ">=", count: int = 1, boolean: str = "and",
             callback: Callable | None = None) -> "EloquentBuilder":
+        if "." in relation:
+            # has('posts.comments'): posts that themselves have comments, the count applying to the last step
+            first, rest = relation.split(".", 1)
+            if operator == "<" and count == 1:
+                return this.has(first, "<", 1, boolean, lambda query: query.has(rest, ">=", 1, "and", callback))
+            return this.has(first, ">=", 1, boolean, lambda query: query.has(rest, operator, count, "and", callback))
         relationObject = this.modelClass._relationFor(relation)
         if relationObject is None:
             raise RelationNotFound(this.modelClass.__name__, relation)
@@ -182,31 +228,285 @@ class EloquentBuilder:
     def whereDoesntHave(this, relation: str, callback: Callable | None = None) -> "EloquentBuilder":
         return this.doesntHave(relation, "and", callback)
 
-    def whereRelation(this, relation: str, column: str, operator: Any = None, value: Any = None) -> "EloquentBuilder":
+    def orDoesntHave(this, relation: str) -> "EloquentBuilder":
+        return this.doesntHave(relation, "or")
+
+    def orWhereDoesntHave(this, relation: str, callback: Callable | None = None) -> "EloquentBuilder":
+        return this.doesntHave(relation, "or", callback)
+
+    def whereRelation(this, relation: str, column: Any, operator: Any = None, value: Any = None) -> "EloquentBuilder":
         return this.whereHas(relation, lambda query: query.where(column, operator, value))
+
+    def orWhereRelation(this, relation: str, column: Any, operator: Any = None, value: Any = None) -> "EloquentBuilder":
+        return this.orWhereHas(relation, lambda query: query.where(column, operator, value))
+
+    def whereDoesntHaveRelation(this, relation: str, column: Any, operator: Any = None, value: Any = None) -> "EloquentBuilder":
+        return this.whereDoesntHave(relation, lambda query: query.where(column, operator, value))
+
+    def withWhereHas(this, relation: str, callback: Callable | None = None, operator: str = ">=", count: int = 1) -> "EloquentBuilder":
+        """Filter by a relation and eager load it with the same constraint, in one call."""
+        this.whereHas(relation, callback, operator, count)
+        return this.with_({relation: callback} if callback is not None else relation)
+
+    def whereBelongsTo(this, related: Any, relationName: str | None = None, boolean: str = "and") -> "EloquentBuilder":
+        """Post.whereBelongsTo(user): where user_id = user.id, the columns read from the BelongsTo
+        relation. A collection of models gives a whereIn. Name the relation when there are several."""
+        from venomorm.relations import BelongsToRelation
+
+        models = list(related) if isinstance(related, (list, tuple, Collection)) else [related]
+        if not models:
+            raise ValueError("whereBelongsTo() needs at least one model.")
+        relatedClass = type(models[0])
+        relationObject = None
+        if relationName is not None:
+            relationObject = this.modelClass._relationFor(relationName)
+        else:
+            for name in this.modelClass._relationDeclarations:
+                candidate = this.modelClass._relationFor(name)
+                if isinstance(candidate, BelongsToRelation) and candidate.relatedClass is relatedClass:
+                    relationObject = candidate
+                    break
+        if not isinstance(relationObject, BelongsToRelation):
+            raise RelationNotFound(this.modelClass.__name__, relationName or relatedClass.__name__)
+        column = this.modelClass.qualifyColumn(relationObject.foreignKey())
+        keys = [model.getAttribute(relationObject.ownerKey()) for model in models]
+        if len(keys) == 1:
+            this.query.where(column, "=", keys[0], boolean)
+        else:
+            this.query.whereIn(column, keys, boolean)
+        return this
+
+    def orWhereBelongsTo(this, related: Any, relationName: str | None = None) -> "EloquentBuilder":
+        return this.whereBelongsTo(related, relationName, "or")
+
+    def whereAttachedTo(this, related: Any, relationName: str | None = None) -> "EloquentBuilder":
+        """Rows linked through a many-to-many to these models: Post.whereAttachedTo(tag)."""
+        models = list(related) if isinstance(related, (list, tuple, Collection)) else [related]
+        relatedClass = type(models[0])
+        name = relationName
+        if name is None:
+            for candidate in this.modelClass._relationDeclarations:
+                relationObject = this.modelClass._relationFor(candidate)
+                if getattr(relationObject, "relatedClass", None) is relatedClass:
+                    name = candidate
+                    break
+        if name is None:
+            raise RelationNotFound(this.modelClass.__name__, relatedClass.__name__)
+        keys = [model.getKey() for model in models]
+        return this.whereHas(name, lambda query: query.whereIn(relatedClass.qualifyColumn(relatedClass.primaryKey), keys))
+
+    # Polymorphic existence -------------------------------------------------
+
+    def whereHasMorph(this, relation: str, types: Any, callback: Callable | None = None, operator: str = ">=",
+                      count: int = 1, boolean: str = "and") -> "EloquentBuilder":
+        """Comment.whereHasMorph('commentable', [Post, Video], lambda query, type: query.where(...)).
+        types='*' means every type found in the table."""
+        from venomorm.relations import MorphToRelation, Relation
+
+        relationObject = this.modelClass._relationFor(relation)
+        if not isinstance(relationObject, MorphToRelation):
+            raise RelationNotFound(this.modelClass.__name__, relation)
+        typeColumn = this.modelClass.qualifyColumn(relationObject.morphType())
+        keyColumn = this.modelClass.qualifyColumn(relationObject.foreignKey())
+        if types == "*" or types == ["*"]:
+            types = [value for value in this.modelClass.query().withoutGlobalScope("softDeletes").distinct()
+                     .whereNotNull(relationObject.morphType()).pluck(relationObject.morphType())]
+        elif not isinstance(types, (list, tuple)):
+            types = [types]
+        classes = [Relation.getMorphedModel(item) if isinstance(item, str) else item for item in types]
+
+        def group(query: Any) -> None:
+            for relatedClass in classes:
+                subquery = relatedClass.query()
+                subquery.whereColumn(relatedClass.qualifyColumn(relationObject.ownerKey(relatedClass)), "=", keyColumn)
+                if callback is not None:
+                    _callWithType(callback, subquery, relatedClass)
+                subquery._applyGlobalScopes()
+                subquery.query.orders, subquery.query.bindings["order"] = [], []
+
+                def branch(inner: Any, subquery: Any = subquery, relatedClass: Any = relatedClass) -> None:
+                    inner.where(typeColumn, "=", relatedClass.getMorphClass())
+                    if operator == ">=" and count == 1:
+                        inner.whereExists(subquery.query)
+                    elif operator == "<" and count == 1:
+                        inner.whereNotExists(subquery.query)
+                    else:
+                        from venomorm.connection import Expression
+
+                        counting = subquery.query
+                        counting.columns = [Expression("count(*)")]
+                        inner.whereRaw(f"({counting.toSql()}) {operator} ?", counting.getBindings() + [count])
+
+                query.orWhere(branch)
+
+        if not classes:
+            # No type can match, as Laravel answers an empty type list
+            this.query.whereRaw("1 = 0" if operator != "<" else "1 = 1", [], boolean)
+            return this
+        if operator == "<" and count == 1:
+            # Doesn't have: no listed type matches, which also keeps rows of other types
+            def notGroup(query: Any) -> None:
+                for relatedClass in classes:
+                    subquery = relatedClass.query()
+                    subquery.whereColumn(relatedClass.qualifyColumn(relationObject.ownerKey(relatedClass)), "=", keyColumn)
+                    if callback is not None:
+                        _callWithType(callback, subquery, relatedClass)
+                    subquery._applyGlobalScopes()
+
+                    def branch(inner: Any, subquery: Any = subquery, relatedClass: Any = relatedClass) -> None:
+                        inner.where(typeColumn, "=", relatedClass.getMorphClass()).whereExists(subquery.query)
+
+                    query.orWhere(branch)
+
+            sql, bindings = _negatedGroup(this.query, notGroup)
+            this.query.whereRaw(sql, bindings, boolean)
+            return this
+        this.query.whereNested(group, boolean)
+        return this
+
+    def orWhereHasMorph(this, relation: str, types: Any, callback: Callable | None = None, operator: str = ">=", count: int = 1) -> "EloquentBuilder":
+        return this.whereHasMorph(relation, types, callback, operator, count, "or")
+
+    def whereDoesntHaveMorph(this, relation: str, types: Any, callback: Callable | None = None) -> "EloquentBuilder":
+        return this.whereHasMorph(relation, types, callback, "<", 1)
+
+    def orWhereDoesntHaveMorph(this, relation: str, types: Any, callback: Callable | None = None) -> "EloquentBuilder":
+        return this.whereHasMorph(relation, types, callback, "<", 1, "or")
+
+    def hasMorph(this, relation: str, types: Any, operator: str = ">=", count: int = 1) -> "EloquentBuilder":
+        return this.whereHasMorph(relation, types, None, operator, count)
+
+    def doesntHaveMorph(this, relation: str, types: Any) -> "EloquentBuilder":
+        return this.whereDoesntHaveMorph(relation, types)
+
+    def whereMorphRelation(this, relation: str, types: Any, column: Any, operator: Any = None, value: Any = None) -> "EloquentBuilder":
+        return this.whereHasMorph(relation, types, lambda query, type=None: query.where(column, operator, value))
+
+    def orWhereMorphRelation(this, relation: str, types: Any, column: Any, operator: Any = None, value: Any = None) -> "EloquentBuilder":
+        return this.orWhereHasMorph(relation, types, lambda query, type=None: query.where(column, operator, value))
+
+    def whereMorphedTo(this, relation: str, model: Any, boolean: str = "and") -> "EloquentBuilder":
+        """Comment.whereMorphedTo('commentable', post): matches type and key; a class matches the type only."""
+        from venomorm.relations import MorphToRelation
+
+        relationObject = this.modelClass._relationFor(relation)
+        if not isinstance(relationObject, MorphToRelation):
+            raise RelationNotFound(this.modelClass.__name__, relation)
+        typeColumn = this.modelClass.qualifyColumn(relationObject.morphType())
+        keyColumn = this.modelClass.qualifyColumn(relationObject.foreignKey())
+        if model is None:
+            this.query.whereNull(typeColumn, boolean)
+            return this
+        if isinstance(model, type):
+            this.query.where(typeColumn, "=", model.getMorphClass(), boolean)
+            return this
+
+        def group(query: Any) -> None:
+            query.where(typeColumn, "=", type(model).getMorphClass())
+            query.where(keyColumn, "=", model.getAttribute(relationObject.ownerKey(type(model))))
+
+        this.query.whereNested(group, boolean)
+        return this
+
+    def orWhereMorphedTo(this, relation: str, model: Any) -> "EloquentBuilder":
+        return this.whereMorphedTo(relation, model, "or")
+
+    def whereNotMorphedTo(this, relation: str, model: Any, boolean: str = "and") -> "EloquentBuilder":
+        from venomorm.relations import MorphToRelation
+
+        relationObject = this.modelClass._relationFor(relation)
+        if not isinstance(relationObject, MorphToRelation):
+            raise RelationNotFound(this.modelClass.__name__, relation)
+        typeColumn = this.modelClass.qualifyColumn(relationObject.morphType())
+        keyColumn = this.modelClass.qualifyColumn(relationObject.foreignKey())
+        if isinstance(model, type):
+            this.query.where(typeColumn, "!=", model.getMorphClass(), boolean)
+            return this
+        grammar = this.query.grammar
+        this.query.whereRaw(f"not ({grammar.wrap(typeColumn)} = ? and {grammar.wrap(keyColumn)} = ?)",
+                            [type(model).getMorphClass(), model.getAttribute(relationObject.ownerKey(type(model)))], boolean)
+        return this
+
+    def orWhereNotMorphedTo(this, relation: str, model: Any) -> "EloquentBuilder":
+        return this.whereNotMorphedTo(relation, model, "or")
 
     # Global scopes ---------------------------------------------------------
 
-    def withoutGlobalScope(this, name: str) -> "EloquentBuilder":
-        this.withoutGlobalScopes.add(name)
+    def withoutGlobalScope(this, scope: Any) -> "EloquentBuilder":
+        """Leave one global scope out of this query: a name, a scope class or an instance."""
+        from venomorm.model import scopeKey
+
+        this._removedScopes.add(scopeKey(scope))
         return this
 
-    def withTrashed(this) -> "EloquentBuilder":
-        return this.withoutGlobalScope("softDeletes")
+    def withoutGlobalScopes(this, scopes: Iterable[Any] | None = None) -> "EloquentBuilder":
+        """Leave out the given global scopes, or all of them (soft deletes included) with no argument."""
+        if scopes is None:
+            this._removedScopes.add("softDeletes")
+            this._removedScopes.update(this.modelClass.getGlobalScopes().keys())
+            return this
+        for scope in scopes:
+            this.withoutGlobalScope(scope)
+        return this
+
+    def withoutGlobalScopesExcept(this, scopes: Iterable[Any]) -> "EloquentBuilder":
+        from venomorm.model import scopeKey
+
+        kept = {scopeKey(scope) for scope in scopes}
+        everything = set(this.modelClass.getGlobalScopes().keys()) | {"softDeletes"}
+        this._removedScopes.update(everything - kept)
+        return this
+
+    def removedScopes(this) -> list[str]:
+        return sorted(this._removedScopes)
+
+    def withTrashed(this, withTrashed: bool = True) -> "EloquentBuilder":
+        return this.withoutGlobalScope("softDeletes") if withTrashed else this.withoutTrashed()
 
     def onlyTrashed(this) -> "EloquentBuilder":
         this.withoutGlobalScope("softDeletes")
         return this.whereNotNull(this.modelClass.getQualifiedDeletedAtColumn())
 
     def withoutTrashed(this) -> "EloquentBuilder":
-        this.withoutGlobalScopes.discard("softDeletes")
+        this._removedScopes.discard("softDeletes")
         return this
 
     def _applyGlobalScopes(this) -> None:
-        if this.modelClass.usesSoftDeletes() and "softDeletes" not in this.withoutGlobalScopes:
+        this._applyScopesTo(this.query)
+
+    def _applyScopesTo(this, query: Builder) -> None:
+        """Soft deletes and every registered global scope, once per query object."""
+        if query.__dict__.get("_globalScopesApplied"):
+            return
+        query.__dict__["_globalScopesApplied"] = True
+        if this.modelClass.usesSoftDeletes() and "softDeletes" not in this._removedScopes:
             column = this.modelClass.getQualifiedDeletedAtColumn()
-            if not any(where.get("column") == column and where["type"] == "Null" for where in this.query.wheres):
-                this.query.whereNull(column)
+            if not any(where.get("column") == column and where["type"] == "Null" for where in query.wheres):
+                query.whereNull(column)
+        scopes = {name: scope for name, scope in this.modelClass.getGlobalScopes().items() if name not in this._removedScopes}
+        if not scopes:
+            return
+        builder = this if query is this.query else this._wrapping(query)
+        for scope in scopes.values():
+            # Each scope's wheres are grouped, so an orWhere inside one cannot leak out of it
+            before = len(query.wheres)
+            if hasattr(scope, "apply"):
+                scope.apply(builder, this.modelClass)
+            else:
+                scope(builder)
+            added = query.wheres[before:]
+            if len(added) > 1 and any(where.get("boolean") == "or" for where in added):
+                _groupWheres(query, before)
+
+    def _wrapping(this, query: Builder) -> "EloquentBuilder":
+        """An EloquentBuilder over another query (a clone), without taking over its rowProcessor."""
+        wrapper = object.__new__(EloquentBuilder)
+        wrapper.query = query
+        wrapper.modelClass = this.modelClass
+        wrapper.eagerLoad = {}
+        wrapper._removedScopes = set(this._removedScopes)
+        wrapper._existsAliases = set()
+        return wrapper
 
     # Reading ---------------------------------------------------------------
 
@@ -379,8 +679,70 @@ class EloquentBuilder:
     def clone(this) -> "EloquentBuilder":
         duplicate = EloquentBuilder(this.query.clone(), this.modelClass)
         duplicate.eagerLoad = dict(this.eagerLoad)
-        duplicate.withoutGlobalScopes = set(this.withoutGlobalScopes)
+        duplicate._removedScopes = set(this._removedScopes)
+        duplicate._existsAliases = set(this._existsAliases)
         return duplicate
 
     def __repr__(this) -> str:
         return f"<{this.modelClass.__name__}Query {this.query.toSql()} {this.query.getBindings()}>"
+
+
+def aggregateAlias(name: str, column: str, function: str) -> str:
+    """Laravel's naming: comments_count, orders_sum_price, comments_exists."""
+    parts = [snake(name), function]
+    if column != "*":
+        parts.append(snake(column.split(".")[-1]))
+    return "_".join(parts)
+
+
+def _relationItems(relations: Any, column: str, function: str) -> list[tuple[str, str, Callable | None]]:
+    if isinstance(relations, dict):
+        pairs = list(relations.items())
+    elif isinstance(relations, (list, tuple)):
+        pairs = [(relation, None) for relation in relations]
+    else:
+        pairs = [(relations, None)]
+    items = []
+    for name, constraint in pairs:
+        if " as " in name:
+            name, alias = [part.strip() for part in name.split(" as ")]
+        else:
+            alias = aggregateAlias(name, column, function)
+        items.append((name, alias, constraint))
+    return items
+
+
+def _qualified(column: str, related: "EloquentBuilder") -> str:
+    return column if "." in column else f"{related.modelClass.getTable()}.{column}"
+
+
+def _callWithType(callback: Callable, query: Any, relatedClass: Any) -> None:
+    """whereHasMorph callbacks may take (query) or (query, type), as in Laravel."""
+    import inspect
+
+    try:
+        positional = [parameter for parameter in inspect.signature(callback).parameters.values()
+                      if parameter.kind in (parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD)]
+    except (TypeError, ValueError):
+        positional = []
+    if len(positional) >= 2:
+        callback(query, relatedClass)
+    else:
+        callback(query)
+
+
+def _negatedGroup(query: Any, group: Callable) -> tuple[str, list]:
+    """not (...) around a nested group of wheres, compiled with the query's grammar."""
+    nested = query.forNestedWhere() if hasattr(query, "forNestedWhere") else type(query)(query.connection)
+    group(nested)
+    sql = nested.toSql()
+    condition = sql.split(" where ", 1)[1] if " where " in sql else "1 = 1"
+    return f"not ({condition})", nested.getBindings()
+
+
+def _groupWheres(query: Builder, start: int) -> None:
+    """Wrap the wheres added from `start` on into one nested group. The flat where bindings
+    keep their order either way, so only the where list changes, as in Laravel."""
+    nested = query.forNestedWhere()
+    nested.wheres = query.wheres[start:]
+    query.wheres = query.wheres[:start] + [{"type": "Nested", "query": nested, "boolean": "and"}]
