@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import random
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, TypeVar
 
 
 def _get(item: Any, key: str, default: Any = None) -> Any:
@@ -21,7 +21,12 @@ def _get(item: Any, key: str, default: Any = None) -> Any:
     return getattr(item, key, default)
 
 
-class Collection(list):
+T = TypeVar("T")
+
+
+class Collection(list[T]):
+    """A list with Laravel's collection methods. Collection[Post] is a collection of posts, for type hints."""
+
     def __init__(this, items: Iterable[Any] | dict | None = None) -> None:
         if isinstance(items, dict):
             this._keys: list[Any] | None = list(items.keys())

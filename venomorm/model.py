@@ -25,7 +25,7 @@ import inspect
 import json
 import sys
 import textwrap
-from typing import Any, Callable, ClassVar, Iterable
+from typing import Any, Callable, ClassVar, Iterable, TypeVar
 
 from venomorm.casts import castFromDatabase, castToDatabase, now
 from venomorm.collection import Collection
@@ -943,7 +943,7 @@ class Model(metaclass=ModelMeta):
         if declaration is not None and isinstance(value, Model):
             value.__dict__["_loadedVia"] = (declaration.bind(this), this, name)
         elif declaration is not None and isinstance(value, Collection):
-            value = _RelatedCollection(value, declaration.bind(this), this, name)
+            value = RelatedCollection(value, declaration.bind(this), this, name)
         this.relations[name] = value
         return this
 
@@ -1038,8 +1038,12 @@ class Model(metaclass=ModelMeta):
         return True
 
 
-class _RelatedCollection(Collection):
-    """A Collection that remembers the relationship it came from, so `post.comments()` works."""
+RelatedModel = TypeVar("RelatedModel")
+
+
+class RelatedCollection(Collection[RelatedModel]):
+    """What a to-many relationship reads as: a Collection that remembers the relationship it came
+    from, so `post.comments()` works. RelatedCollection[Comment] in a type hint."""
 
     def __init__(this, items: Iterable[Any], relation: Relation, parent: "Model", name: str) -> None:
         super().__init__(items)
@@ -1050,6 +1054,9 @@ class _RelatedCollection(Collection):
     def __call__(this) -> Relation:
         this.parent.unsetRelation(this.name)
         return this.relation
+
+
+_RelatedCollection = RelatedCollection  # the name earlier releases used
 
 
 def _plainForDatabase(value: Any, dateFormat: str) -> Any:
