@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import decimal
+import enum
 import json
 from typing import Any, Callable
 
@@ -27,11 +28,21 @@ def _asDateClass(value: Any) -> Any:
     return value
 
 
-def castFromDatabase(value: Any, castType: str) -> Any:
+def castFromDatabase(value: Any, castType: Any, model: Any = None, key: str | None = None) -> Any:
+    caster = resolveCaster(castType)
+    if caster is not None:
+        if not hasattr(caster, "get"):
+            return value  # an inbound-only cast changes values on the way in only
+        return caster.get(model, key, value, getattr(model, "attributes", {}) if model is not None else {})
     if value is None:
         return None
     base, _, argument = castType.partition(":")
     base = base.lower()
+    if base == "encrypted":
+        decrypted = decryptValue(value)
+        return castFromDatabase(decrypted, argument) if argument else decrypted
+    if base == "hashed":
+        return value
     if base in ("int", "integer"):
         return int(value)
     if base in ("real", "float", "double"):
@@ -47,11 +58,17 @@ def castFromDatabase(value: Any, castType: str) -> Any:
         return bool(value)
     if base in ("json", "array", "dict", "list", "object", "collection"):
         if isinstance(value, (dict, list)):
-            return value
-        try:
-            return json.loads(value)
-        except (TypeError, ValueError):
-            return value
+            decoded = value
+        else:
+            try:
+                decoded = json.loads(value)
+            except (TypeError, ValueError):
+                return value
+        if base == "collection":
+            from venomorm.collection import Collection
+
+            return Collection(decoded) if isinstance(decoded, (list, dict)) else decoded
+        return decoded
     if base in ("datetime", "immutable_datetime", "custom_datetime"):
         return _asDateClass(toDatetime(value))
     if base in ("date", "immutable_date"):
@@ -63,12 +80,29 @@ def castFromDatabase(value: Any, castType: str) -> Any:
     return value
 
 
-def castToDatabase(value: Any, castType: str) -> Any:
+def castToDatabase(value: Any, castType: Any, model: Any = None, key: str | None = None) -> Any:
+    caster = resolveCaster(castType)
+    if caster is not None:
+        if not hasattr(caster, "set"):
+            return value
+        return caster.set(model, key, value, getattr(model, "attributes", {}) if model is not None else {})
     if value is None:
         return None
-    base = castType.partition(":")[0].lower()
+    base, _, argument = castType.partition(":")
+    base = base.lower()
+    if base == "encrypted":
+        stored = castToDatabase(value, argument) if argument else value
+        if not isinstance(stored, str):
+            stored = json.dumps(stored, default=str) if isinstance(stored, (dict, list)) else str(stored)
+        return encryptValue(stored)
+    if base == "hashed":
+        return hashValue(value)
     if base in ("json", "array", "dict", "list", "object", "collection"):
-        return value if isinstance(value, str) else json.dumps(value, default=str)
+        if isinstance(value, str):
+            return value
+        if hasattr(value, "all") and callable(value.all) and isinstance(value, list):
+            value = value.all()  # a Collection, keyed or not
+        return json.dumps(value, default=_jsonDefault)
     if base in ("bool", "boolean"):
         # stays a Python bool: each grammar's prepareBindings turns it into what its database wants.
         # Form input arrives as text, and bool("0") is True in Python, so strings read as PHP reads them.
@@ -123,3 +157,247 @@ def now() -> datetime.datetime:
     current = _clock() if _clock is not None else datetime.datetime.now()
     # Stored without a zone, the way Laravel writes `Y-m-d H:i:s`
     return current.replace(microsecond=0, tzinfo=None)
+
+
+def _jsonDefault(value: Any) -> Any:
+    if isinstance(value, enum.Enum):
+        return value.value
+    if hasattr(value, "toDict"):
+        return value.toDict()
+    return str(value)
+
+
+# Encrypted and hashed casts ---------------------------------------------------
+
+_encrypter: Any = None
+_hasher: Any = None
+
+
+def useEncrypter(encrypter: Any) -> None:
+    """What the `encrypted` casts use. Anything with encryptString/decryptString (Venom's Crypt)
+    or encrypt/decrypt (cryptography's Fernet) works: useEncrypter(Fernet(key))."""
+    global _encrypter
+    _encrypter = encrypter
+
+
+def useHasher(hasher: Any) -> None:
+    """What the `hashed` cast uses: anything with make(value) and, ideally, isHashed(value)
+    (Venom's Hash). Standalone, pass e.g. an object wrapping bcrypt or argon2."""
+    global _hasher
+    _hasher = hasher
+
+
+def encryptValue(value: str) -> str:
+    if _encrypter is None:
+        raise RuntimeError("The encrypted cast needs an encrypter. Call venomorm.casts.useEncrypter(...) first, "
+                           "for example with cryptography's Fernet(key). A Venom app sets this up for you.")
+    if hasattr(_encrypter, "encryptString"):
+        return _encrypter.encryptString(value)
+    encrypted = _encrypter.encrypt(value.encode() if _wantsBytes(_encrypter) else value)
+    return encrypted.decode() if isinstance(encrypted, bytes) else encrypted
+
+
+def decryptValue(value: Any) -> str:
+    if _encrypter is None:
+        raise RuntimeError("The encrypted cast needs an encrypter. Call venomorm.casts.useEncrypter(...) first.")
+    if hasattr(_encrypter, "decryptString"):
+        return _encrypter.decryptString(value)
+    decrypted = _encrypter.decrypt(value.encode() if isinstance(value, str) and _wantsBytes(_encrypter) else value)
+    return decrypted.decode() if isinstance(decrypted, bytes) else decrypted
+
+
+def _wantsBytes(encrypter: Any) -> bool:
+    return type(encrypter).__name__ in ("Fernet", "MultiFernet") or getattr(encrypter, "usesBytes", False)
+
+
+def hashValue(value: Any) -> Any:
+    if value is None:
+        return None
+    if _hasher is None:
+        raise RuntimeError("The hashed cast needs a hasher. Call venomorm.casts.useHasher(...) first. "
+                           "A Venom app sets this up for you.")
+    if hasattr(_hasher, "isHashed") and _hasher.isHashed(value):
+        return value
+    return _hasher.make(value)
+
+
+# Class based casts --------------------------------------------------------------
+
+class CastsAttributes:
+    """Laravel's CastsAttributes: a value object cast.
+
+        class AddressCast(CastsAttributes):
+            def get(this, model, key, value, attributes):
+                return Address(attributes['address_line_one'], attributes['address_line_two'])
+
+            def set(this, model, key, value, attributes):
+                return {'address_line_one': value.lineOne, 'address_line_two': value.lineTwo}
+
+    set() may return one value for the column, or a dict of several columns."""
+
+    withoutObjectCaching = False
+
+    def get(this, model: Any, key: str, value: Any, attributes: dict) -> Any:
+        return value
+
+    def set(this, model: Any, key: str, value: Any, attributes: dict) -> Any:
+        return value
+
+
+class CastsInboundAttributes:
+    """A cast that only changes values on the way into the database (hashing, normalising)."""
+
+    def set(this, model: Any, key: str, value: Any, attributes: dict) -> Any:
+        return value
+
+
+class EnumCast(CastsAttributes):
+    """casts = {'status': OrderStatus}: stored as the enum's value, read back as the member."""
+
+    withoutObjectCaching = True
+
+    def __init__(this, enumClass: type[enum.Enum]) -> None:
+        this.enumClass = enumClass
+
+    def get(this, model: Any, key: str, value: Any, attributes: dict) -> Any:
+        if value is None or isinstance(value, this.enumClass):
+            return value
+        try:
+            return this.enumClass(value)
+        except ValueError:
+            # MySQL hands back '1' for an int-backed enum stored in a string column, and the like
+            for member in this.enumClass:
+                if str(member.value) == str(value):
+                    return member
+            raise
+
+    def set(this, model: Any, key: str, value: Any, attributes: dict) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, this.enumClass):
+            return value.value
+        return this.enumClass(value).value
+
+
+class AsArrayObject(CastsAttributes):
+    """A JSON column read as a dict you can change in place; the change is saved:
+    casts = {'options': AsArrayObject}; user.options['theme'] = 'dark'; user.save()."""
+
+    def get(this, model: Any, key: str, value: Any, attributes: dict) -> Any:
+        if value is None:
+            return None
+        decoded = value if isinstance(value, (dict, list)) else json.loads(value)
+        return ArrayObject(decoded) if isinstance(decoded, dict) else decoded
+
+    def set(this, model: Any, key: str, value: Any, attributes: dict) -> Any:
+        if value is None:
+            return None
+        return json.dumps(dict(value) if isinstance(value, dict) else value, default=_jsonDefault)
+
+
+class ArrayObject(dict):
+    """The dict AsArrayObject hands out."""
+
+    def toArray(this) -> dict:
+        return dict(this)
+
+    def toDict(this) -> dict:
+        return dict(this)
+
+
+class AsCollection(CastsAttributes):
+    """A JSON column read as a Collection you can change in place; the change is saved.
+    AsCollection.of(Option) maps every item into Option(item)."""
+
+    def __init__(this, itemClass: Any = None) -> None:
+        this.itemClass = itemClass
+
+    @classmethod
+    def of(cls, itemClass: Any) -> "AsCollection":
+        return cls(itemClass)
+
+    def get(this, model: Any, key: str, value: Any, attributes: dict) -> Any:
+        from venomorm.collection import Collection
+
+        if value is None:
+            return None
+        decoded = value if isinstance(value, (dict, list)) else json.loads(value)
+        if this.itemClass is not None and isinstance(decoded, list):
+            decoded = [this.itemClass(item) for item in decoded]
+        return Collection(decoded)
+
+    def set(this, model: Any, key: str, value: Any, attributes: dict) -> Any:
+        if value is None:
+            return None
+        if hasattr(value, "all") and isinstance(value, list):
+            value = value.all()
+        return json.dumps(value, default=_jsonDefault)
+
+
+class AsEnumCollection(CastsAttributes):
+    """A JSON list of enum values read as a Collection of members: AsEnumCollection.of(Role)."""
+
+    def __init__(this, enumClass: type[enum.Enum]) -> None:
+        this.enumClass = enumClass
+
+    @classmethod
+    def of(cls, enumClass: type[enum.Enum]) -> "AsEnumCollection":
+        return cls(enumClass)
+
+    def get(this, model: Any, key: str, value: Any, attributes: dict) -> Any:
+        from venomorm.collection import Collection
+
+        if value is None:
+            return None
+        decoded = value if isinstance(value, list) else json.loads(value)
+        return Collection([EnumCast(this.enumClass).get(model, key, item, attributes) for item in decoded])
+
+    def set(this, model: Any, key: str, value: Any, attributes: dict) -> Any:
+        if value is None:
+            return None
+        return json.dumps([item.value if isinstance(item, enum.Enum) else this.enumClass(item).value for item in value])
+
+
+class AsEnumArrayObject(AsEnumCollection):
+    def get(this, model: Any, key: str, value: Any, attributes: dict) -> Any:
+        found = super().get(model, key, value, attributes)
+        return None if found is None else list(found)
+
+
+def resolveCaster(castType: Any) -> Any:
+    """The object behind a non-string cast, or None for the built-in string casts.
+    An Enum class, a CastsAttributes class or instance, or a Castable with castUsing()."""
+    if castType is None or isinstance(castType, str):
+        return None
+    if isinstance(castType, type):
+        if issubclass(castType, enum.Enum):
+            return _cached(castType, lambda: EnumCast(castType))
+        if hasattr(castType, "castUsing"):
+            return _cached(castType, lambda: castType.castUsing([]))
+        return _cached(castType, castType)
+    if isinstance(castType, tuple) and castType and isinstance(castType[0], type):
+        # (Castable, arguments...) like Laravel's Castable::class.':argument'
+        castable, *arguments = castType
+        if hasattr(castable, "castUsing"):
+            return castable.castUsing(arguments)
+        return castable(*arguments)
+    return castType
+
+
+_casterInstances: dict[Any, Any] = {}
+
+
+def _cached(key: Any, factory: Callable[[], Any]) -> Any:
+    if key not in _casterInstances:
+        _casterInstances[key] = factory()
+    return _casterInstances[key]
+
+
+def cachesObject(castType: Any, value: Any) -> bool:
+    """Whether a cast result is kept on the model so in-place changes are saved, as Laravel caches
+    objects from class casts (not enums, not plain values)."""
+    caster = resolveCaster(castType)
+    if caster is None or getattr(caster, "withoutObjectCaching", False):
+        return False
+    return value is not None and not isinstance(value, (str, int, float, bool, bytes, enum.Enum, decimal.Decimal,
+                                                         datetime.date))

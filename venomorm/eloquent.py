@@ -33,6 +33,7 @@ class EloquentBuilder:
         this.eagerLoad: dict[str, Callable | None] = {}
         this._removedScopes: set[str] = set()
         this._existsAliases: set[str] = set()
+        this._queryCasts: dict[str, Any] = {}
         this.query.rowProcessor = this.hydrate
         if hasattr(this.query, "beforeQuery"):
             # Global scopes apply when the SQL is compiled, so every forwarded method sees them
@@ -77,6 +78,9 @@ class EloquentBuilder:
             rows = [{key: (bool(value) if key in this._existsAliases and value is not None else value)
                      for key, value in row.items()} for row in rows]
         models = Collection([this.modelClass._fromRow(row) for row in rows])
+        if this._queryCasts:
+            for model in models:
+                model.mergeCasts(this._queryCasts)
         if len(models) > 1:
             from venomorm.model import Model
 
@@ -159,6 +163,12 @@ class EloquentBuilder:
             this.query.bindings["select"] += subquery.getBindings()
             if function == "exists":
                 this._existsAliases.add(alias)
+        return this
+
+    def withCasts(this, casts: dict[str, Any]) -> "EloquentBuilder":
+        """Casts for the columns of this query only, such as a selected subquery:
+        User.select('users.*').addSelect({'last_posted_at': ...}).withCasts({'last_posted_at': 'datetime'})"""
+        this._queryCasts.update(casts)
         return this
 
     def withCount(this, *relations: Any) -> "EloquentBuilder":
@@ -506,6 +516,7 @@ class EloquentBuilder:
         wrapper.eagerLoad = {}
         wrapper._removedScopes = set(this._removedScopes)
         wrapper._existsAliases = set()
+        wrapper._queryCasts = {}
         return wrapper
 
     # Reading ---------------------------------------------------------------
@@ -681,6 +692,7 @@ class EloquentBuilder:
         duplicate.eagerLoad = dict(this.eagerLoad)
         duplicate._removedScopes = set(this._removedScopes)
         duplicate._existsAliases = set(this._existsAliases)
+        duplicate._queryCasts = dict(this._queryCasts)
         return duplicate
 
     def __repr__(this) -> str:

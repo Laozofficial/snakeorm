@@ -28,7 +28,7 @@ import sys
 import textwrap
 from typing import Any, Callable, ClassVar, Iterable, TypeVar
 
-from venomorm.casts import castFromDatabase, castToDatabase, now
+from venomorm.casts import cachesObject, castFromDatabase, castToDatabase, now, resolveCaster
 from venomorm.collection import Collection
 from venomorm.connection import DB, Connection
 from venomorm.eloquent import EloquentBuilder
@@ -158,6 +158,13 @@ class ModelMeta(type):
         cls._listeners = {}
         cls._globalScopes = {}
         cls._bootedClass = False
+        if name != "Model" and usesUniqueIds(cls):
+            # HasUuids / HasUlids come after Model in the bases, so set what they imply here,
+            # unless the class says otherwise itself
+            if "incrementing" not in namespace:
+                cls.incrementing = False
+            if "keyType" not in namespace:
+                cls.keyType = "string"
         return cls
 
     def __getattr__(cls, name: str) -> Any:
@@ -502,7 +509,11 @@ class Model(metaclass=ModelMeta):
         prepared = {}
         for key, value in values.items():
             castType = cls.getCasts().get(key)
-            prepared[key] = castToDatabase(value, castType) if castType else _plainForDatabase(value, cls.dateFormat)
+            stored = castToDatabase(value, castType, None, key) if castType else _plainForDatabase(value, cls.dateFormat)
+            if isinstance(stored, dict) and resolveCaster(castType) is not None:
+                prepared.update(stored)   # a value object cast spanning several columns
+            else:
+                prepared[key] = stored
         return prepared
 
     # Attribute access ------------------------------------------------------
@@ -516,6 +527,9 @@ class Model(metaclass=ModelMeta):
         relations = object.__getattribute__(this, "relations")
         if name in relations:
             return relations[name]
+        if resolveCaster(this._instanceCasts().get(name)) is not None:
+            # A value object cast may be built from other columns: address from line_one and line_two
+            return this._castAttribute(name, attributes.get(name))
         if name in type(this).columnTypes():
             # A column of the table that this instance has not loaded or set yet
             return this._missingAttribute(name)
@@ -560,6 +574,8 @@ class Model(metaclass=ModelMeta):
             return this._relationValue(key)
         if key in this.relations:
             return this.relations[key]
+        if resolveCaster(this._instanceCasts().get(key)) is not None:
+            return this._castAttribute(key, this.attributes.get(key))
         if key in type(this).columnTypes():
             return this._missingAttribute(key, default)
         return default
@@ -582,16 +598,25 @@ class Model(metaclass=ModelMeta):
         if accessor is not None:
             accessor.__set__(this, value)
             return this
+        castType = this._instanceCasts().get(key)
+        if castType is not None and resolveCaster(castType) is not None:
+            this._castObjects().pop(key, None)
+            this._storeCastResult(key, castToDatabase(value, castType, this, key), castType)
+            if cachesObject(castType, value):
+                this._castObjects()[key] = value
+            return this
         this.attributes[key] = this._castForDatabaseValue(key, value)
         return this
 
     def setRawAttributes(this, attributes: dict[str, Any], sync: bool = False) -> "Model":
         object.__setattr__(this, "attributes", dict(attributes))
+        object.__setattr__(this, "_castObjectCache", {})
         if sync:
             this.syncOriginal()
         return this
 
     def getAttributes(this) -> dict[str, Any]:
+        this._mergeCachedCasts()
         return {key: this._castAttribute(key, value) for key, value in this.attributes.items()}
 
     def getOriginal(this, key: str | None = None, default: Any = None) -> Any:
@@ -599,8 +624,57 @@ class Model(metaclass=ModelMeta):
             return dict(this.original)
         return this.original.get(key, default)
 
+    def _instanceCasts(this) -> dict[str, Any]:
+        extra = this.__dict__.get("_extraCasts")
+        return {**type(this).getCasts(), **extra} if extra else type(this).getCasts()
+
+    def mergeCasts(this, casts: dict[str, Any]) -> "Model":
+        """Casts for this instance only, on top of the model's: what withCasts() uses."""
+        object.__setattr__(this, "_extraCasts", {**this.__dict__.get("_extraCasts", {}), **casts})
+        return this
+
+    def hasCast(this, key: str, types: Any = None) -> bool:
+        castType = this._instanceCasts().get(key)
+        if castType is None:
+            return False
+        if types is None:
+            return True
+        wanted = [types] if isinstance(types, str) else list(types)
+        return isinstance(castType, str) and castType.partition(":")[0] in wanted
+
+    def _castObjects(this) -> dict[str, Any]:
+        cache = this.__dict__.get("_castObjectCache")
+        if cache is None:
+            cache = {}
+            object.__setattr__(this, "_castObjectCache", cache)
+        return cache
+
+    def _mergeCachedCasts(this) -> None:
+        """Write value objects and collections changed in place back into the attributes, so
+        user.options['theme'] = 'dark' is saved, as Laravel's class cast cache does."""
+        cache = this.__dict__.get("_castObjectCache")
+        if not cache:
+            return
+        casts = this._instanceCasts()
+        for key, value in list(cache.items()):
+            this._storeCastResult(key, castToDatabase(value, casts.get(key), this, key), casts.get(key))
+
+    def _storeCastResult(this, key: str, stored: Any, castType: Any) -> None:
+        if isinstance(stored, dict) and resolveCaster(castType) is not None:
+            this.attributes.update(stored)
+        else:
+            this.attributes[key] = stored
+
     def _castAttribute(this, key: str, value: Any) -> Any:
-        castType = type(this).getCasts().get(key)
+        castType = this._instanceCasts().get(key)
+        if castType is not None and resolveCaster(castType) is not None:
+            cache = this._castObjects()
+            if key in cache:
+                return cache[key]
+            result = castFromDatabase(value, castType, this, key)
+            if cachesObject(castType, result):
+                cache[key] = result
+            return result
         if castType:
             return castFromDatabase(value, castType)
         # SQLite hands timestamps back as text, MySQL and PostgreSQL as datetimes: both go through the cast
@@ -609,9 +683,9 @@ class Model(metaclass=ModelMeta):
         return value
 
     def _castForDatabaseValue(this, key: str, value: Any) -> Any:
-        castType = type(this).getCasts().get(key)
+        castType = this._instanceCasts().get(key)
         if castType:
-            return castToDatabase(value, castType)
+            return castToDatabase(value, castType, this, key)
         return _plainForDatabase(value, this.dateFormat)
 
     # Mass assignment -------------------------------------------------------
@@ -789,6 +863,7 @@ class Model(metaclass=ModelMeta):
     # Dirty tracking ----------------------------------------------------------
 
     def getDirty(this) -> dict[str, Any]:
+        this._mergeCachedCasts()
         return {key: value for key, value in this.attributes.items() if key not in this.original or this.original[key] != value}
 
     def isDirty(this, *keys: str) -> bool:
@@ -808,6 +883,7 @@ class Model(metaclass=ModelMeta):
         return dict(this.__dict__.get("_changes", {}))
 
     def syncOriginal(this) -> "Model":
+        this._mergeCachedCasts()
         object.__setattr__(this, "original", dict(this.attributes))
         return this
 
@@ -825,6 +901,9 @@ class Model(metaclass=ModelMeta):
 
     @classmethod
     def resolveRouteBinding(cls, value: Any, field: str | None = None) -> "Model | None":
+        column = field or cls.getRouteKeyName()
+        if usesUniqueIds(cls) and column in cls().uniqueIds() and not cls().isValidUniqueId(value):
+            return None   # a malformed uuid or ulid is a 404, never a database error
         return cls.query().where(cls.qualifyColumn(field or cls.getRouteKeyName()), "=", value).first()
 
     # Persistence -----------------------------------------------------------
@@ -914,6 +993,8 @@ class Model(metaclass=ModelMeta):
         return any(modelClass is None or issubclass(modelClass, candidate) for candidate in ignored)
 
     def _performInsert(this) -> bool:
+        if usesUniqueIds(type(this)):
+            this.setUniqueIds()
         if this._fireEvent("creating") is False:
             return False
         if this.timestamps:
@@ -1040,13 +1121,15 @@ class Model(metaclass=ModelMeta):
         if fresh is not None:
             object.__setattr__(this, "attributes", dict(fresh.attributes))
             object.__setattr__(this, "relations", {})
+            object.__setattr__(this, "_castObjectCache", {})
             this.syncOriginal()
         return this
 
     def replicate(this, exclude: Iterable[str] = ()) -> "Model":
         """An unsaved copy without the key and timestamps. Fires `replicating` on the copy."""
         skipped = set(exclude) | {this.primaryKey, this.CREATED_AT, this.UPDATED_AT, this.DELETED_AT}
-        skipped |= set(getattr(type(this), "uniqueIds", lambda: [])() if callable(getattr(type(this), "uniqueIds", None)) else [])
+        if usesUniqueIds(type(this)):
+            skipped |= set(this.uniqueIds())
         copy = type(this)()
         copy.forceFill({key: value for key, value in this.attributes.items() if key not in skipped})
         object.__setattr__(copy, "relations", dict(this.relations))
@@ -1402,3 +1485,9 @@ def _afterCommitHandler(handler: Callable[[Any], Any]) -> Callable[[Any], Any]:
         type(model).getConnection().afterCommit(lambda: handler(model))
 
     return waitForCommit
+
+
+def usesUniqueIds(cls: type) -> bool:
+    """True for a model using HasUuids, HasVersion4Uuids or HasUlids. Read from the class
+    dictionaries, because an unknown class attribute on a model starts a query."""
+    return any(base.__dict__.get("usesUniqueIds", False) for base in cls.__mro__)
