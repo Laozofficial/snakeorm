@@ -140,3 +140,23 @@ def test_after_commit_observers_wait_for_the_transaction(shop):
         assert calls == ["Inside"]
     finally:
         Shop._listeners.clear()
+
+
+def test_global_scopes_reach_forwarded_query_methods():
+    from venomorm import SoftDeletes
+
+    class Memo(Model, SoftDeletes):
+        fillable = ["body"]
+
+    with Schema.create("memos") as table:
+        table.id()
+        table.string("body")
+        table.timestamps()
+        table.softDeletes()
+    kept = Memo.create({"body": "kept"})
+    Memo.create({"body": "gone"}).delete()
+    assert [note.body for note in Memo.lazyById(10)] == ["kept"]
+    assert [note.body for note in Memo.query().cursor()] == ["kept"]
+    assert Memo.where("id", ">", 0).sole().id == kept.id
+    assert [memo.body for memo in Memo.cursorPaginate(5).items] == ["kept"]
+    assert len(list(Memo.withTrashed().lazyById(10))) == 2

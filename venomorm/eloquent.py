@@ -616,6 +616,14 @@ class EloquentBuilder:
         this._applyGlobalScopes()
         return this.query.simplePaginate(perPage or this.modelClass.perPage, columns, pageName, page)
 
+    def cursorPaginate(this, perPage: int | None = None, columns: Iterable[str] = ("*",), cursorName: str = "cursor",
+                       cursor: Any = None) -> Any:
+        """Keyset pagination. With no orderBy, models are ordered by their primary key, as in Laravel."""
+        this._applyGlobalScopes()
+        if not this.query.orders:
+            this.query.orderBy(this.modelClass.qualifyColumn(this.modelClass.primaryKey))
+        return this.query.cursorPaginate(perPage or this.modelClass.perPage, columns, cursorName, cursor)
+
     def chunk(this, size: int, callback: Callable) -> bool:
         this._applyGlobalScopes()
         return this.query.chunk(size, callback)
