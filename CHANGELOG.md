@@ -43,6 +43,8 @@ read and patched:
 
 The first release. The ORM.
 
-[Unreleased]: https://github.com/Laozofficial/venom-orm/compare/v0.0.2...0.x
+[Unreleased]: https://github.com/Laozofficial/venom-orm/compare/v0.0.5...0.x
+[0.0.5]: https://github.com/Laozofficial/venom-orm/compare/v0.0.4...v0.0.5
+[0.0.4]: https://github.com/Laozofficial/venom-orm/compare/v0.0.2...v0.0.4
 [0.0.2]: https://github.com/Laozofficial/venom-orm/compare/v0.0.1...v0.0.2
 [0.0.1]: https://github.com/Laozofficial/venom-orm/releases/tag/v0.0.1
