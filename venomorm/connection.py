@@ -14,6 +14,7 @@ transaction handling live in one place.
 
 from __future__ import annotations
 
+import random
 import threading
 import time
 from contextlib import contextmanager
@@ -82,6 +83,10 @@ class Connection:
         this._threadState = threading.local()
         this._sharedState = _ConnectionState() if this.isSharedAcrossThreads() else None
         this._openedConnections: list[Any] = []
+        # 'read' and 'write' hold what differs for each side (usually the host); the rest is shared
+        this.writeConfig = _sideConfig(this.config, "write")
+        this.readConfig = _sideConfig(this.config, "read") if this.config.get("read") else None
+        this.sticky = bool(this.config.get("sticky"))
 
     def isSharedAcrossThreads(this) -> bool:
         """True for in-memory SQLite, which must be one connection to be one database."""
@@ -122,23 +127,47 @@ class Connection:
                 this._openedConnections.append(state.raw)
         return state.raw
 
-    def _open(this) -> Any:
+    def readRaw(this) -> Any:
+        """The connection selects read from. It is the write connection when no `read` is
+        configured, inside a transaction, and (with `sticky`) once this request has written."""
+        state = this._state()
+        if this.readConfig is None or state.depth > 0 or (this.sticky and state.recordsModified):
+            return this.raw()
+        if state.readRaw is None:
+            state.readRaw = this._open(this.readConfig)
+            with this._lock:
+                this._openedConnections.append(state.readRaw)
+        return state.readRaw
+
+    def recordsHaveBeenModified(this, value: bool = True) -> None:
+        """Remember that this request wrote, so a sticky connection reads its own writes."""
+        this._state().recordsModified = value
+
+    def hasModifiedRecords(this) -> bool:
+        return this._state().recordsModified
+
+    def forgetRecordModificationState(this) -> None:
+        """Call when a request ends: the next one may read from a replica again."""
+        this._state().recordsModified = False
+
+    def _open(this, config: dict[str, Any] | None = None) -> Any:
+        config = config if config is not None else this.writeConfig
         if this.driver == "sqlite":
             import sqlite3
 
-            database = str(this.config.get("database", ":memory:"))
+            database = str(config.get("database", ":memory:"))
             usesUri = database.startswith("file:")
             if database != ":memory:" and not usesUri:
                 Path(database).parent.mkdir(parents=True, exist_ok=True)
             raw = sqlite3.connect(database, check_same_thread=False, isolation_level=None,
-                                  timeout=float(this.config.get("busy_timeout", 5000)) / 1000, uri=usesUri)
+                                  timeout=float(config.get("busy_timeout", 5000)) / 1000, uri=usesUri)
             raw.row_factory = sqlite3.Row
-            if this.config.get("foreign_key_constraints", True):
+            if config.get("foreign_key_constraints", True):
                 raw.execute("PRAGMA foreign_keys = ON")
-            if this.config.get("journal_mode"):
-                raw.execute(f"PRAGMA journal_mode = {str(this.config['journal_mode']).upper()}")
-            if this.config.get("synchronous"):
-                raw.execute(f"PRAGMA synchronous = {str(this.config['synchronous']).upper()}")
+            if config.get("journal_mode"):
+                raw.execute(f"PRAGMA journal_mode = {str(config['journal_mode']).upper()}")
+            if config.get("synchronous"):
+                raw.execute(f"PRAGMA synchronous = {str(config['synchronous']).upper()}")
             return raw
         if this.driver in ("mysql", "mariadb"):
             try:
@@ -147,19 +176,19 @@ class Connection:
             except ImportError as missing:
                 raise ImportError("MySQL needs the PyMySQL driver. Install it with: pip install venom-orm[mysql] (or pip install venom-framework[mysql] in a Venom app)") from missing
             options = dict(
-                host=this.config.get("host", "127.0.0.1"),
-                port=int(this.config.get("port", 3306)),
-                user=this.config.get("username", "root"),
-                password=this.config.get("password", ""),
-                database=this.config.get("database"),
-                charset=this.config.get("charset", "utf8mb4"),
+                host=config.get("host", "127.0.0.1"),
+                port=int(config.get("port", 3306)),
+                user=config.get("username", "root"),
+                password=config.get("password", ""),
+                database=config.get("database"),
+                charset=config.get("charset", "utf8mb4"),
                 cursorclass=pymysql.cursors.DictCursor,
                 autocommit=True,
             )
-            if this.config.get("unix_socket"):
-                options["unix_socket"] = this.config["unix_socket"]
-            if this.config.get("options"):
-                options.update(this.config["options"])
+            if config.get("unix_socket"):
+                options["unix_socket"] = config["unix_socket"]
+            if config.get("options"):
+                options.update(config["options"])
             return pymysql.connect(**options)
         try:
             import psycopg
@@ -167,32 +196,34 @@ class Connection:
         except ImportError as missing:
             raise ImportError("PostgreSQL needs the psycopg driver. Install it with: pip install venom-orm[pgsql] (or pip install venom-framework[pgsql] in a Venom app)") from missing
         options = dict(
-            host=this.config.get("host", "127.0.0.1"),
-            port=int(this.config.get("port", 5432)),
-            user=this.config.get("username", "postgres"),
-            password=this.config.get("password", ""),
-            dbname=this.config.get("database"),
+            host=config.get("host", "127.0.0.1"),
+            port=int(config.get("port", 5432)),
+            user=config.get("username", "postgres"),
+            password=config.get("password", ""),
+            dbname=config.get("database"),
             autocommit=True,
             row_factory=dict_row,
         )
-        if this.config.get("sslmode"):
-            options["sslmode"] = this.config["sslmode"]
-        if this.config.get("options"):
-            options.update(this.config["options"])
+        if config.get("sslmode"):
+            options["sslmode"] = config["sslmode"]
+        if config.get("options"):
+            options.update(config["options"])
         raw = psycopg.connect(**options)
-        if this.config.get("search_path"):
-            raw.execute(f"set search_path to {this.config['search_path']}")
+        if config.get("search_path"):
+            raw.execute(f"set search_path to {config['search_path']}")
         return raw
 
     def disconnect(this) -> None:
         """Close this thread's connection. Call it when a request ends if you want no idle connection kept."""
         state = this._state()
-        if state.raw is not None:
-            raw, state.raw, state.depth = state.raw, None, 0
+        for opened in (state.raw, state.readRaw):
+            if opened is None:
+                continue
             with this._lock:
-                if raw in this._openedConnections:
-                    this._openedConnections.remove(raw)
-            _closeQuietly(raw)
+                if opened in this._openedConnections:
+                    this._openedConnections.remove(opened)
+            _closeQuietly(opened)
+        state.raw, state.readRaw, state.depth = None, None, 0
 
     def disconnectAll(this) -> None:
         """Close the connections of every thread."""
@@ -201,7 +232,7 @@ class Connection:
         for raw in opened:
             _closeQuietly(raw)
         if this._sharedState is not None:
-            this._sharedState.raw, this._sharedState.depth = None, 0
+            this._sharedState.raw, this._sharedState.readRaw, this._sharedState.depth = None, None, 0
         this._threadState = threading.local()
 
     def reconnect(this) -> Any:
@@ -210,7 +241,7 @@ class Connection:
 
     # Running queries ------------------------------------------------------
 
-    def _run(this, sql: str, bindings: list | tuple, operation) -> Any:
+    def _run(this, sql: str, bindings: list | tuple, operation, useRead: bool = False) -> Any:
         started = time.perf_counter()
         prepared = this.grammar.prepareBindings(list(bindings))
         statement = this.grammar.placeholders(sql)
@@ -219,18 +250,18 @@ class Connection:
             this.queryLog.append({"query": sql, "bindings": prepared, "time": 0.0})
             return _PRETEND_RESULTS.get(operation.__name__, None)
         try:
-            result = this._execute(statement, prepared, operation, sql)
+            result = this._execute(statement, prepared, operation, sql, useRead)
         except QueryException as error:
             if state.depth > 0 or not this._causedByLostConnection(error):
                 raise
             this.reconnect()
-            result = this._execute(statement, prepared, operation, sql)
+            result = this._execute(statement, prepared, operation, sql, useRead)
         this._logQuery(sql, prepared, started)
         return result
 
-    def _execute(this, statement: str, prepared: list, operation, sql: str) -> Any:
+    def _execute(this, statement: str, prepared: list, operation, sql: str, useRead: bool = False) -> Any:
         with this._lock if this._sharedState is not None else _NO_LOCK:
-            raw = this.raw()  # a missing driver raises ImportError here, with the install hint, unwrapped
+            raw = this.readRaw() if useRead else this.raw()  # a missing driver raises ImportError here, with the install hint, unwrapped
             try:
                 cursor = raw.cursor()
                 cursor.execute(statement, prepared)
@@ -253,14 +284,19 @@ class Connection:
             for listener in list(this.listeners):
                 listener(event)
 
-    def select(this, sql: str, bindings: list | tuple = ()) -> list[dict[str, Any]]:
+    def select(this, sql: str, bindings: list | tuple = (), useReadPdo: bool = True) -> list[dict[str, Any]]:
+        """Run a select. It reads from the `read` side when one is configured; pass
+        useReadPdo=False (or use selectFromWriteConnection) to read from the `write` side."""
         def fetchAll(cursor):
             rows = cursor.fetchall()
             return [dict(row) for row in rows]
 
-        return this._run(sql, bindings, fetchAll)
+        return this._run(sql, bindings, fetchAll, useRead=useReadPdo)
 
-    def cursor(this, sql: str, bindings: list | tuple = (), chunkSize: int = 1000) -> Iterator[dict[str, Any]]:
+    def selectFromWriteConnection(this, sql: str, bindings: list | tuple = ()) -> list[dict[str, Any]]:
+        return this.select(sql, bindings, useReadPdo=False)
+
+    def cursor(this, sql: str, bindings: list | tuple = (), chunkSize: int = 1000, useReadPdo: bool = True) -> Iterator[dict[str, Any]]:
         """Yield the rows of a select one at a time, fetched from the driver in chunks.
         SQLite streams them from disk. PyMySQL and psycopg read the whole result into the
         client first, as PHP's PDO does, so for a very large table use lazyById instead."""
@@ -271,7 +307,7 @@ class Connection:
             this.queryLog.append({"query": sql, "bindings": prepared, "time": 0.0})
             return
         try:
-            cursor = this.raw().cursor()
+            cursor = (this.readRaw() if useReadPdo else this.raw()).cursor()
             cursor.execute(statement, prepared)
         except Exception as error:
             raise QueryException(str(error), sql, prepared) from error
@@ -289,33 +325,44 @@ class Connection:
             except Exception:
                 pass
 
-    def selectOne(this, sql: str, bindings: list | tuple = ()) -> dict[str, Any] | None:
-        rows = this.select(sql, bindings)
+    def selectOne(this, sql: str, bindings: list | tuple = (), useReadPdo: bool = True) -> dict[str, Any] | None:
+        rows = this.select(sql, bindings, useReadPdo)
         return rows[0] if rows else None
 
-    def scalar(this, sql: str, bindings: list | tuple = ()) -> Any:
-        row = this.selectOne(sql, bindings)
+    def scalar(this, sql: str, bindings: list | tuple = (), useReadPdo: bool = True) -> Any:
+        row = this.selectOne(sql, bindings, useReadPdo)
         if not row:
             return None
         return next(iter(row.values()))
 
     def insert(this, sql: str, bindings: list | tuple = ()) -> bool:
         this._run(sql, bindings, lambda cursor: None)
+        this.recordsHaveBeenModified()
         return True
 
     def insertGetId(this, sql: str, bindings: list | tuple = (), sequence: str | None = None) -> Any:
         if this.grammar.supportsReturning:
-            return this._run(sql, bindings, lambda cursor: next(iter(cursor.fetchone().values())))
-        return this._run(sql, bindings, lambda cursor: cursor.lastrowid)
+            identifier = this._run(sql, bindings, lambda cursor: next(iter(cursor.fetchone().values())))
+        else:
+            identifier = this._run(sql, bindings, lambda cursor: cursor.lastrowid)
+        this.recordsHaveBeenModified()
+        return identifier
 
     def update(this, sql: str, bindings: list | tuple = ()) -> int:
-        return this._run(sql, bindings, lambda cursor: cursor.rowcount)
+        return this._affecting(sql, bindings)
 
     def delete(this, sql: str, bindings: list | tuple = ()) -> int:
-        return this._run(sql, bindings, lambda cursor: cursor.rowcount)
+        return this._affecting(sql, bindings)
+
+    def _affecting(this, sql: str, bindings: list | tuple) -> int:
+        count = this._run(sql, bindings, lambda cursor: cursor.rowcount)
+        if count and count > 0:
+            this.recordsHaveBeenModified()
+        return count
 
     def statement(this, sql: str, bindings: list | tuple = ()) -> bool:
         this._run(sql, bindings, lambda cursor: None)
+        this.recordsHaveBeenModified()
         return True
 
     def unprepared(this, sql: str) -> bool:
@@ -332,6 +379,7 @@ class Connection:
             except Exception as error:
                 raise QueryException(str(error), sql) from error
         this._logQuery(sql, [], started)
+        this.recordsHaveBeenModified()
         return True
 
     def listen(this, callback: Callable[[QueryExecuted], Any]) -> None:
@@ -466,6 +514,8 @@ class _ConnectionState:
 
     def __init__(this) -> None:
         this.raw: Any = None
+        this.readRaw: Any = None            # the `read` side, when one is configured
+        this.recordsModified = False        # this thread wrote since the last request ended
         this.depth = 0
         this.pretending = False
         this.afterCommitCallbacks: list[list[Callable[[], Any]]] = []
@@ -480,6 +530,20 @@ class _NoLock:
 
 
 _NO_LOCK = _NoLock()
+
+
+def _sideConfig(config: dict[str, Any], side: str) -> dict[str, Any]:
+    """The settings for the 'read' or the 'write' side: the shared settings, with that side's own
+    laid over them. A side may be a list of choices, and a host may be a list of hosts; one is
+    picked at random for each new connection, which spreads the load."""
+    shared = {key: value for key, value in config.items() if key not in ("read", "write")}
+    own = config.get(side) or {}
+    if isinstance(own, (list, tuple)):
+        own = random.choice(list(own)) if own else {}
+    merged = {**shared, **dict(own)}
+    if isinstance(merged.get("host"), (list, tuple)):
+        merged["host"] = random.choice(list(merged["host"])) if merged["host"] else None
+    return merged
 
 
 def _closeQuietly(raw: Any) -> None:
