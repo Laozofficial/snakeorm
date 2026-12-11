@@ -45,7 +45,32 @@ jobs:
         with:
           name: dist
           path: dist/
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - name: Upload to PyPI
+        id: upload
+        uses: pypa/gh-action-pypi-publish@release/v1
+        continue-on-error: true
+      # Sigstore's transparency log signs every upload and fails now and then with a 5xx
+      # (pypa/gh-action-pypi-publish#364). Nothing reaches PyPI when it does, so wait and try
+      # again: three tries, two and then five minutes apart. skip-existing keeps a try from
+      # failing on a file an earlier try already uploaded.
+      - name: Wait before the second try
+        if: steps.upload.outcome == 'failure'
+        run: sleep 120
+      - name: Upload to PyPI, second try
+        id: retry
+        if: steps.upload.outcome == 'failure'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        continue-on-error: true
+        with:
+          skip-existing: true
+      - name: Wait before the last try
+        if: steps.upload.outcome == 'failure' && steps.retry.outcome == 'failure'
+        run: sleep 300
+      - name: Upload to PyPI, last try
+        if: steps.upload.outcome == 'failure' && steps.retry.outcome == 'failure'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
 
   release:
     needs: publish
