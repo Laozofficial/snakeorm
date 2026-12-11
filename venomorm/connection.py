@@ -14,6 +14,7 @@ transaction handling live in one place.
 
 from __future__ import annotations
 
+import contextvars
 import random
 import threading
 import time
@@ -23,6 +24,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 from venomorm.exceptions import ConnectionNotConfigured, QueryException
 from venomorm.query.grammar import Grammar, MySQLGrammar, PostgresGrammar, SQLiteGrammar
+from venomorm.query.sqlserver import SqlServerGrammar
 
 if TYPE_CHECKING:
     from venomorm.query.builder import Builder
@@ -34,6 +36,9 @@ GRAMMARS: dict[str, type[Grammar]] = {
     "pgsql": PostgresGrammar,
     "postgres": PostgresGrammar,
     "postgresql": PostgresGrammar,
+    "sqlsrv": SqlServerGrammar,
+    "sqlserver": SqlServerGrammar,
+    "mssql": SqlServerGrammar,
 }
 
 
@@ -53,10 +58,13 @@ class QueryExecuted:
 
 # Messages a driver gives when the server dropped the connection (MySQL's "gone away", a
 # restarted PostgreSQL). Outside a transaction the query is retried once on a new connection.
+SQL_SERVER_DRIVERS = ("sqlsrv", "sqlserver", "mssql")
+
 LOST_CONNECTION_MESSAGES = (
     "server has gone away", "lost connection", "no connection to the server", "connection is closed",
     "connection already closed", "server closed the connection unexpectedly", "broken pipe",
     "connection reset by peer", "the connection is lost", "cannot operate on a closed database", "terminating connection", "ssl connection has been closed",
+    "dbprocess is dead", "not connected to any mssql server", "write to the server failed", "read from the server failed",
 )
 
 
@@ -87,6 +95,7 @@ class Connection:
         this.writeConfig = _sideConfig(this.config, "write")
         this.readConfig = _sideConfig(this.config, "read") if this.config.get("read") else None
         this.sticky = bool(this.config.get("sticky"))
+        this._writtenKey = object()
 
     def isSharedAcrossThreads(this) -> bool:
         """True for in-memory SQLite, which must be one connection to be one database."""
@@ -131,7 +140,7 @@ class Connection:
         """The connection selects read from. It is the write connection when no `read` is
         configured, inside a transaction, and (with `sticky`) once this request has written."""
         state = this._state()
-        if this.readConfig is None or state.depth > 0 or (this.sticky and state.recordsModified):
+        if this.readConfig is None or state.depth > 0 or (this.sticky and this.hasModifiedRecords()):
             return this.raw()
         if state.readRaw is None:
             state.readRaw = this._open(this.readConfig)
@@ -140,15 +149,21 @@ class Connection:
         return state.readRaw
 
     def recordsHaveBeenModified(this, value: bool = True) -> None:
-        """Remember that this request wrote, so a sticky connection reads its own writes."""
-        this._state().recordsModified = value
+        """Remember that this request wrote, so a sticky connection reads its own writes. It is kept
+        in a context variable: every web request runs in a context of its own, so the next request
+        starts clean and may read from a replica again."""
+        if this.readConfig is None:
+            return
+        written = _WRITTEN_CONNECTIONS.get()
+        if value != (this._writtenKey in written):
+            _WRITTEN_CONNECTIONS.set(written | {this._writtenKey} if value else written - {this._writtenKey})
 
     def hasModifiedRecords(this) -> bool:
-        return this._state().recordsModified
+        return this._writtenKey in _WRITTEN_CONNECTIONS.get()
 
     def forgetRecordModificationState(this) -> None:
-        """Call when a request ends: the next one may read from a replica again."""
-        this._state().recordsModified = False
+        """For a long-running worker: call between jobs so the next one may read from a replica again."""
+        this.recordsHaveBeenModified(False)
 
     def _open(this, config: dict[str, Any] | None = None) -> Any:
         config = config if config is not None else this.writeConfig
@@ -190,6 +205,28 @@ class Connection:
             if config.get("options"):
                 options.update(config["options"])
             return pymysql.connect(**options)
+        if this.driver in SQL_SERVER_DRIVERS:
+            try:
+                import pymssql
+            except ImportError as missing:
+                raise ImportError("SQL Server needs the pymssql driver. Install it with: pip install venom-orm[sqlsrv] (or pip install venom-framework[sqlsrv] in a Venom app)") from missing
+            options = dict(
+                server=config.get("host", "127.0.0.1"),
+                port=str(config.get("port", 1433)),
+                user=config.get("username", "sa"),
+                password=config.get("password", ""),
+                database=config.get("database") or "",
+                charset=config.get("charset", "UTF-8"),
+                as_dict=True,
+                autocommit=True,
+            )
+            if config.get("login_timeout") is not None:
+                options["login_timeout"] = int(config["login_timeout"])
+            if config.get("timeout") is not None:
+                options["timeout"] = int(config["timeout"])
+            if config.get("options"):
+                options.update(config["options"])
+            return pymssql.connect(**options)
         try:
             import psycopg
             from psycopg.rows import dict_row
@@ -264,7 +301,7 @@ class Connection:
             raw = this.readRaw() if useRead else this.raw()  # a missing driver raises ImportError here, with the install hint, unwrapped
             try:
                 cursor = raw.cursor()
-                cursor.execute(statement, prepared)
+                cursor.execute(statement, tuple(prepared))
                 return operation(cursor)
             except QueryException:
                 raise
@@ -308,7 +345,7 @@ class Connection:
             return
         try:
             cursor = (this.readRaw() if useReadPdo else this.raw()).cursor()
-            cursor.execute(statement, prepared)
+            cursor.execute(statement, tuple(prepared))
         except Exception as error:
             raise QueryException(str(error), sql, prepared) from error
         this._logQuery(sql, prepared, started)
@@ -374,6 +411,11 @@ class Connection:
             try:
                 if this.driver == "sqlite":
                     this.raw().executescript(sql)
+                elif this.driver in SQL_SERVER_DRIVERS:
+                    cursor = this.raw().cursor()
+                    cursor.execute(sql)
+                    while cursor.nextset():     # a batch may hold several statements; run through them all
+                        pass
                 else:
                     this.raw().cursor().execute(sql)
             except Exception as error:
@@ -392,9 +434,9 @@ class Connection:
         state = this._state()
         with this._lock if this._sharedState is not None else _NO_LOCK:
             if state.depth == 0:
-                this.raw().cursor().execute("BEGIN")
+                this.raw().cursor().execute(this.grammar.beginStatement)
             else:
-                this.raw().cursor().execute(f"SAVEPOINT trans{state.depth + 1}")
+                this.raw().cursor().execute(this.grammar.savepointStatement(f"trans{state.depth + 1}"))
             state.depth += 1
             state.afterCommitCallbacks.append([])
 
@@ -402,9 +444,11 @@ class Connection:
         state = this._state()
         with this._lock if this._sharedState is not None else _NO_LOCK:
             if state.depth == 1:
-                this.raw().cursor().execute("COMMIT")
+                this.raw().cursor().execute(this.grammar.commitStatement)
             elif state.depth > 1:
-                this.raw().cursor().execute(f"RELEASE SAVEPOINT trans{state.depth}")
+                release = this.grammar.releaseSavepointStatement(f"trans{state.depth}")
+                if release:
+                    this.raw().cursor().execute(release)
             state.depth = max(0, state.depth - 1)
             committed = state.afterCommitCallbacks.pop() if state.afterCommitCallbacks else []
             if state.depth > 0 and state.afterCommitCallbacks:
@@ -417,9 +461,9 @@ class Connection:
         state = this._state()
         with this._lock if this._sharedState is not None else _NO_LOCK:
             if state.depth == 1:
-                this.raw().cursor().execute("ROLLBACK")
+                this.raw().cursor().execute(this.grammar.rollbackStatement)
             elif state.depth > 1:
-                this.raw().cursor().execute(f"ROLLBACK TO SAVEPOINT trans{state.depth}")
+                this.raw().cursor().execute(this.grammar.rollbackToSavepointStatement(f"trans{state.depth}"))
             state.depth = max(0, state.depth - 1)
             if state.afterCommitCallbacks:
                 state.afterCommitCallbacks.pop()
@@ -502,6 +546,10 @@ class Connection:
     def getSchemaBuilder(this):
         from venomorm.schema.builder import SchemaBuilder
 
+        if this.driver in SQL_SERVER_DRIVERS:
+            from venomorm.schema.sqlserver import SqlServerSchemaBuilder
+
+            return SqlServerSchemaBuilder(this)
         return SchemaBuilder(this)
 
     def getDatabaseName(this) -> str:
@@ -515,7 +563,6 @@ class _ConnectionState:
     def __init__(this) -> None:
         this.raw: Any = None
         this.readRaw: Any = None            # the `read` side, when one is configured
-        this.recordsModified = False        # this thread wrote since the last request ended
         this.depth = 0
         this.pretending = False
         this.afterCommitCallbacks: list[list[Callable[[], Any]]] = []
@@ -530,6 +577,10 @@ class _NoLock:
 
 
 _NO_LOCK = _NoLock()
+
+
+# The connections with separate read and write hosts that the current request has written to
+_WRITTEN_CONNECTIONS: contextvars.ContextVar[frozenset] = contextvars.ContextVar("venomorm_written_connections", default=frozenset())
 
 
 def _sideConfig(config: dict[str, Any], side: str) -> dict[str, Any]:

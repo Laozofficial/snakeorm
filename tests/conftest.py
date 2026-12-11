@@ -3,6 +3,7 @@ same suite against a real server:
 
     VENOMORM_TEST_DRIVER=mysql VENOMORM_TEST_DATABASE=snakeorm_test pytest
     VENOMORM_TEST_DRIVER=pgsql VENOMORM_TEST_PORT=5499 VENOMORM_TEST_PASSWORD=secret pytest
+    VENOMORM_TEST_DRIVER=sqlsrv VENOMORM_TEST_PORT=14399 VENOMORM_TEST_PASSWORD=secret pytest
 
 Optional: VENOMORM_TEST_HOST, VENOMORM_TEST_PORT, VENOMORM_TEST_USERNAME, VENOMORM_TEST_PASSWORD.
 """
@@ -19,7 +20,8 @@ DRIVER = os.environ.get("VENOMORM_TEST_DRIVER", "sqlite").lower()
 def connectionConfig() -> dict:
     if DRIVER == "sqlite":
         return {"driver": "sqlite", "database": ":memory:"}
-    defaults = {"mysql": ("root", "3306"), "mariadb": ("root", "3306"), "pgsql": ("postgres", "5432")}[DRIVER]
+    defaults = {"mysql": ("root", "3306"), "mariadb": ("root", "3306"), "pgsql": ("postgres", "5432"),
+                "sqlsrv": ("sa", "1433")}[DRIVER]
     return {
         "driver": DRIVER,
         "host": os.environ.get("VENOMORM_TEST_HOST", "127.0.0.1"),

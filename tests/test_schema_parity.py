@@ -306,13 +306,14 @@ def test_virtual_generated_column_runs():
         table.id()
         table.string("first")
         table.string("last")
-        table.string("shout").virtualAs("upper(first)" if DRIVER == "sqlite" else "upper(`first`)")
+        table.string("shout").virtualAs({"sqlite": "upper(first)", "sqlsrv": "upper([first])"}.get(DRIVER, "upper(`first`)"))
     DB.table("people").insert({"first": "ada", "last": "lovelace"})
     assert DB.table("people").value("shout") == "ADA"
 
 
 def test_stored_generated_column_runs():
-    expression = {"sqlite": "first || ' ' || last", "pgsql": "first || ' ' || last"}.get(DRIVER, "concat(`first`, ' ', `last`)")
+    expression = {"sqlite": "first || ' ' || last", "pgsql": "first || ' ' || last",
+                  "sqlsrv": "concat([first], ' ', [last])"}.get(DRIVER, "concat(`first`, ' ', `last`)")
     with Schema.create("people") as table:
         table.id()
         table.string("first")
@@ -332,6 +333,7 @@ def test_starting_value_runs():
     assert DB.table("tickets").value("id") == 500
 
 
+@pytest.mark.skipif(DRIVER == "sqlsrv", reason="a SQL Server full text index needs a catalog, made by hand")
 def test_full_text_index_runs():
     with Schema.create("articles") as table:
         table.id()
@@ -359,6 +361,10 @@ def test_change_drop_foreign_and_drop_primary_run_everywhere():
     makeAuthorsAndBooks()
     DB.table("authors").insert({"name": "Ada"})
     DB.table("books").insert({"author_id": 1, "title": "Notes"})
+    if DRIVER == "sqlsrv":
+        # SQL Server will not change a column while an index uses it
+        with Schema.table("authors") as table:
+            table.dropUnique(["name"])
     with Schema.table("authors") as table:
         table.string("name", 100).nullable().change()
     assert next(column for column in Schema.getColumns("authors") if column["name"] == "name")["nullable"] is True
@@ -368,4 +374,4 @@ def test_change_drop_foreign_and_drop_primary_run_everywhere():
     assert Schema.getForeignKeys("books") == []
     with Schema.table("books") as table:
         table.foreign("author_id").references("id").on("authors").restrictOnDelete()
-    assert Schema.getForeignKeys("books")[0]["on_delete"] == "restrict"
+    assert Schema.getForeignKeys("books")[0]["on_delete"] == ("no action" if DRIVER == "sqlsrv" else "restrict")

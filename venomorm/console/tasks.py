@@ -219,12 +219,16 @@ def dbWipe(settings: ProjectSettings, io: Any, database: str | None = None, drop
 
 
 PLATFORM_NAMES = {"sqlite": "SQLite", "mysql": "MySQL", "mariadb": "MariaDB", "pgsql": "PostgreSQL",
-                  "postgres": "PostgreSQL", "postgresql": "PostgreSQL"}
+                  "postgres": "PostgreSQL", "postgresql": "PostgreSQL", "sqlsrv": "SQL Server",
+                  "sqlserver": "SQL Server", "mssql": "SQL Server"}
 
 
 def databaseVersion(connection: Any) -> str | None:
     queries = {"sqlite": "select sqlite_version() as version", "mysql": "select version() as version",
-               "mariadb": "select version() as version"}
+               "mariadb": "select version() as version",
+               "sqlsrv": "select cast(serverproperty('productversion') as nvarchar(64)) as version",
+               "sqlserver": "select cast(serverproperty('productversion') as nvarchar(64)) as version",
+               "mssql": "select cast(serverproperty('productversion') as nvarchar(64)) as version"}
     try:
         return str(connection.scalar(queries.get(connection.driver, "show server_version")))
     except Exception:  # noqa: BLE001  (an unknown version is not worth failing for)

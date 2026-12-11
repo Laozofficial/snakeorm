@@ -92,6 +92,18 @@ def test_sticky_reads_its_own_writes_until_the_request_ends(stickySplit):
     assert bodies(DB.table("notes").get()) == ["on the replica"]
 
 
+def test_sticky_is_per_request_so_another_request_still_reads_the_replica(stickySplit):
+    import contextvars
+
+    def aRequestThatWrites():
+        DB.table("notes").insert({"body": "written by another request"})
+        return bodies(DB.table("notes").get())
+
+    assert contextvars.copy_context().run(aRequestThatWrites) == ["written by another request"]
+    assert stickySplit.hasModifiedRecords() is False
+    assert bodies(DB.table("notes").get()) == ["on the replica"]
+
+
 def test_without_sticky_a_write_does_not_move_the_reads(split):
     DB.table("notes").insert({"body": "just written"})
     assert split.hasModifiedRecords() is True

@@ -16,6 +16,7 @@ from venomorm.schema.blueprint import Blueprint, ColumnDefinition, ForeignKeyDef
 class SchemaGrammar:
     quoteCharacter = '"'
     supportsDropColumn = True
+    addColumnClause = "add column"      # SQL Server says just "add"
     modifiers = ("VirtualAs", "StoredAs", "Unsigned", "Nullable", "Default", "Increment", "Comment")
 
     # Wrapping ---------------------------------------------------------------------
@@ -121,7 +122,7 @@ class SchemaGrammar:
             if column.isChange:
                 statements.extend(this.compileChangeColumn(blueprint, column))
             else:
-                statements.append(f"alter table {table} add column {this.compileColumn(column)}")
+                statements.append(f"alter table {table} {this.addColumnClause} {this.compileColumn(column)}")
         for foreign in blueprint.foreignKeys:
             statements.extend(this.compileAddForeign(blueprint, foreign))
         statements.extend(this.compileIndexes(blueprint))
@@ -594,4 +595,8 @@ def grammarFor(driver: str) -> SchemaGrammar:
         return MySQLSchemaGrammar(isMaria=driver == "mariadb")
     if driver in ("pgsql", "postgres", "postgresql"):
         return PostgresSchemaGrammar()
+    if driver in ("sqlsrv", "sqlserver", "mssql"):
+        from venomorm.schema.sqlserver import SqlServerSchemaGrammar
+
+        return SqlServerSchemaGrammar()
     raise ValueError(f"No schema grammar for the [{driver}] driver.")
