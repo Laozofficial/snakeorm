@@ -34,18 +34,20 @@ from venomorm.console.output import ConsoleError
 from venomorm.console.project import ProjectSettings
 from venomorm.migrations import Migrator
 from venomorm.venom.modeltypes import STUB_FOLDER, usesModelTypes, writeModelTypes
+from venomorm.venom.paths import folderFor, moduleFor
 
 
 def venomProject() -> ProjectSettings:
     """A Venom app's layout, in the form the shared commands read."""
     application = bootApplication()
+    root = Path(application.basePath)
     return ProjectSettings(
-        root=Path(application.basePath),
-        migrations=[Path(application.databasePath("migrations"))],
-        seeders=Path(application.databasePath("seeders")),
-        factories=Path(application.databasePath("factories")),
-        schema=Path(application.databasePath("schema")),
-        models="app.Models",
+        root=root,
+        migrations=[folderFor("migrations", root)],
+        seeders=folderFor("seeders", root),
+        factories=folderFor("factories", root),
+        schema=folderFor("schema", root),
+        models=moduleFor("models", root),
         consoleName="venom",
     )
 
@@ -100,8 +102,9 @@ class ModelTypesCommand(Command):
     def handle(this) -> int:
         application = bootApplication()
         basePath = Path(application.basePath)
-        if not (basePath / "app" / "Models").is_dir():
-            this.fail("There is no app/Models folder to describe.")
+        models = folderFor("models", basePath)
+        if not models.is_dir():
+            this.fail(f"There is no {models.relative_to(basePath).as_posix()} folder to describe.")
         written = writeModelTypes(basePath)
         models = [path for path in written if path.name != "__init__.pyi"]
         this.info(f"Model types written for {len(models)} model file(s) to {STUB_FOLDER}.")
@@ -126,10 +129,10 @@ class MigrateBaseCommand(Command):
             this.warn(f"Model types were not refreshed: {problem}")
 
     def migrator(this) -> Migrator:
-        application = bootApplication()
+        root = Path(bootApplication().basePath)
         connectionName = this.option("database") if this.hasOption("database") else None
-        return Migrator(application.databasePath("migrations"), connectionName, output=this.line,
-                        schemaPath=application.databasePath("schema"))
+        return Migrator(folderFor("migrations", root), connectionName, output=this.line,
+                        schemaPath=folderFor("schema", root))
 
     def seedIfAsked(this) -> None:
         if this.hasOption("seed"):

@@ -63,10 +63,12 @@ class VenomormRefresher:
     """RefreshDatabase's work: every table dropped, every migration run, DatabaseSeeder if asked."""
 
     def refresh(this, app: Any, seed: bool) -> None:
-        Migrator(app.databasePath("migrations"), output=lambda *_messages: None).fresh()
+        from venomorm.venom.paths import folderFor, moduleFor
+
+        Migrator(folderFor("migrations", app.basePath), output=lambda *_messages: None).fresh()
         if seed:
             # In this process, on this connection: an in-memory database lives only here
-            seeders = importlib.import_module("database.seeders.DatabaseSeeder")
+            seeders = importlib.import_module(moduleFor("seeders", app.basePath) + ".DatabaseSeeder")
             seeders.DatabaseSeeder()()
 
 
@@ -80,6 +82,7 @@ class DatabaseServiceProvider:
         from venom.notifications import useDatabaseNotificationModel
 
         this.configureConnections()
+        this.useAppFolders()
         this.useCarbonDates()
         this.useAppEncrypterAndHasher()
         Database.resolveConnectionsUsing(lambda name=None: DB.connection(name))
@@ -93,6 +96,14 @@ class DatabaseServiceProvider:
 
     def boot(this) -> None:
         this.refreshModelTypesForTheDevelopmentServer()
+
+    def useAppFolders(this) -> None:
+        """Model.factory() and factories without `model` look where [tool.venom.paths] says."""
+        from venomorm.factories import Factory
+        from venomorm.venom.paths import moduleFor
+
+        Factory.useNamespace(moduleFor("factories", this.app.basePath))
+        Factory.useModelNamespace(moduleFor("models", this.app.basePath))
 
     def refreshModelTypesForTheDevelopmentServer(this) -> None:
         """Under `venom serve`, which sets VENOM_DEV_SERVER and boots again after every reload: when a
