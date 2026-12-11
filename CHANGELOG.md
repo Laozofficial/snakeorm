@@ -11,6 +11,13 @@ read and patched:
 
 ## [Unreleased]
 
+## [0.0.7] - 2026-12-11
+
+### Added
+
+- `Factory.useNamespace('db.factories')` and `Factory.useModelNamespace('src.models')` say where factories and models live, as Laravel's `Factory::useNamespace()`. `Factory.guessFactoryNamesUsing(callback)` and `Factory.guessModelNamesUsing(callback)` replace the guessing entirely. A missing factory's error names the folder that was searched.
+- In a Venom app, the ORM reads `[tool.venom.paths]` for its migrations, schema dump, seeders, factories and models, so `migrate`, `db:seed`, `RefreshDatabase`, `model:types` and `Model.factory()` follow a moved folder. With a framework older than 0.0.14 every folder stays at its default.
+
 ## [0.0.6] - 2026-12-10
 
 VenomORM stands on its own: everything below works in Flask, FastAPI, Django or a script, and the

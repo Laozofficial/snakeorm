@@ -172,11 +172,20 @@ def resolveSeeder(settings: ProjectSettings, className: str) -> type:
     return seederClass
 
 
+def useProjectModels(settings: ProjectSettings) -> None:
+    """A factory without `model = ...` finds its model in the project's models setting."""
+    from venomorm.factories import Factory
+
+    if settings.models:
+        Factory.useModelNamespace(settings.models)
+
+
 def runSeeder(settings: ProjectSettings, io: Any, className: str | None = None, database: str | None = None) -> int:
     from venomorm.connection import DB
 
     className = className or "DatabaseSeeder"
     registerProjectModules(settings.factories, "database.factories", settings)
+    useProjectModels(settings)
     seederClass = resolveSeeder(settings, className)
     previous = DB.getDefaultConnection()
     if database:

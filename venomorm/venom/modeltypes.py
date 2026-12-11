@@ -16,9 +16,11 @@ FINGERPRINT_FILE = ".models"
 
 
 def modelsFingerprint(basePath: Path) -> str:
-    """Changes whenever a file in app/Models is added, removed or edited."""
+    """Changes whenever a file in the models folder is added, removed or edited."""
+    from venomorm.venom.paths import folderFor
+
     digest = hashlib.sha256()
-    models = Path(basePath) / "app" / "Models"
+    models = folderFor("models", basePath)
     for path in sorted(models.rglob("*.py")):
         stat = path.stat()
         digest.update(f"{path.relative_to(models).as_posix()}:{stat.st_mtime_ns}:{stat.st_size};".encode())
@@ -30,11 +32,12 @@ def usesModelTypes(basePath: Path) -> bool:
 
 
 def writeModelTypes(basePath: Path) -> list[Path]:
-    """Write the stubs for app.Models, with the fingerprint they were written from."""
+    """Write the stubs for the app's models, with the fingerprint they were written from."""
     from venomorm.stubs import writeModelStubs
+    from venomorm.venom.paths import moduleFor
 
     folder = Path(basePath) / STUB_FOLDER
-    written = writeModelStubs("app.Models", folder, dateType=("venom", "Carbon"))
+    written = writeModelStubs(moduleFor("models", basePath), folder, dateType=("venom", "Carbon"))
     (folder / FINGERPRINT_FILE).write_text(modelsFingerprint(basePath) + "\n", encoding="utf-8")
     return written
 
@@ -50,7 +53,9 @@ def refreshStaleModelTypes(basePath: Path) -> bool:
     """For the development server: rewrite the stubs when a model changed since they were
     written. True when they were rewritten."""
     basePath = Path(basePath)
-    if not usesModelTypes(basePath) or not (basePath / "app" / "Models").is_dir():
+    from venomorm.venom.paths import folderFor
+
+    if not usesModelTypes(basePath) or not folderFor("models", basePath).is_dir():
         return False
     if not modelTypesAreStale(basePath):
         return False

@@ -86,3 +86,15 @@ def blog():
     from tests.blog import Comment, Post, Tag, User
 
     return {"User": User, "Post": Post, "Comment": Comment, "Tag": Tag}
+
+
+@pytest.fixture(autouse=True)
+def defaultFactoryNamespaces():
+    """`db:seed` points factories at the project's models; every test starts from Laravel's names."""
+    from venomorm.factories import Factory
+
+    yield
+    Factory.useNamespace("database.factories")
+    Factory.useModelNamespace("app.Models")
+    Factory.guessFactoryNamesUsing(None)
+    Factory.guessModelNamesUsing(None)

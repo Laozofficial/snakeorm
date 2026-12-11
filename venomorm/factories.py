@@ -55,9 +55,41 @@ class CrossJoinSequence(Sequence):
         super().__init__(*combined)
 
 
+# Where factories and models are looked up by name, as Laravel's Factory::useNamespace() and
+# guessModelNamesUsing() set them. A Venom app sets both from [tool.venom.paths].
+_namespaces = {"factories": "database.factories", "models": "app.Models"}
+_guessers: dict[str, Callable[..., Any] | None] = {"factory": None, "model": None}
+
+
 class Factory:
     model: type | None = None
     count_: int | None = None
+
+    @staticmethod
+    def useNamespace(namespace: str) -> None:
+        """The package factories live in: Factory.useNamespace('db.factories'). PostFactory for the
+        Post model is then db.factories.PostFactory."""
+        _namespaces["factories"] = namespace.strip(".")
+
+    @staticmethod
+    def useModelNamespace(namespace: str) -> None:
+        """The package models live in, for a factory without `model = ...`: PostFactory builds
+        <namespace>.Post. Default app.Models."""
+        _namespaces["models"] = namespace.strip(".")
+
+    @staticmethod
+    def guessFactoryNamesUsing(callback: Callable[[str], Any] | None) -> None:
+        """callback(modelName) returns the factory class, or its dotted path, for a model."""
+        _guessers["factory"] = callback
+
+    @staticmethod
+    def guessModelNamesUsing(callback: Callable[["Factory"], Any] | None) -> None:
+        """callback(factory) returns the model class, or its dotted path, for a factory without `model`."""
+        _guessers["model"] = callback
+
+    @staticmethod
+    def namespaces() -> dict[str, str]:
+        return dict(_namespaces)
 
     def __init__(this, count: int | None = None, states: list[Callable] | None = None, has: list[tuple] | None = None,
                  for_: list[tuple] | None = None, afterMaking: list[Callable] | None = None, afterCreating: list[Callable] | None = None,
@@ -185,9 +217,22 @@ class Factory:
     def modelName(this) -> type:
         if this.model is not None:
             return this.model
+        if _guessers["model"] is not None:
+            return _importDotted(_guessers["model"](this))
         name = re.sub(r"Factory$", "", type(this).__name__)
-        module = importlib.import_module(f"app.Models.{name}")
-        return getattr(module, name)
+        namespace = _namespaces["models"]
+        try:
+            # One file per model, as app/Models/Post.py
+            return getattr(importlib.import_module(f"{namespace}.{name}"), name)
+        except ModuleNotFoundError as error:
+            if error.name != f"{namespace}.{name}":
+                raise
+        # Every model in one module or package, as models.py
+        model = getattr(importlib.import_module(namespace), name, None)
+        if model is None:
+            raise LookupError(f"{type(this).__name__} has no `model = ...` and {namespace} has no {name}. "
+                              f"Set model on the factory, or Factory.useModelNamespace() to where the models live.")
+        return model
 
     def newModel(this, attributes: dict[str, Any]) -> Any:
         # Factories skip the fillable guard, as Laravel's do: a factory writes columns like
@@ -350,14 +395,31 @@ class Factory:
         return resolveFactory(modelClass.__name__)
 
 
+def _importDotted(value: Any) -> Any:
+    """A class as given, or the class a dotted path such as 'db.factories.PostFactory' names."""
+    if not isinstance(value, str):
+        return value
+    moduleName, _, className = value.rpartition(".")
+    module = importlib.import_module(moduleName)
+    found = getattr(module, className, None)
+    if found is None:
+        found = getattr(importlib.import_module(value), className, None)
+    return found
+
+
 def resolveFactory(modelName: str) -> Factory:
-    moduleName = f"database.factories.{modelName}Factory"
+    if _guessers["factory"] is not None:
+        return _importDotted(_guessers["factory"](modelName)).new()
+    namespace = _namespaces["factories"]
+    moduleName = f"{namespace}.{modelName}Factory"
+    parents = {".".join(namespace.split(".")[:index]) for index in range(1, namespace.count(".") + 2)}
+    folder = namespace.replace(".", "/")
     try:
         module = importlib.import_module(moduleName)
     except ModuleNotFoundError as error:
-        if error.name not in {moduleName, "database", "database.factories"}:
+        if error.name not in {moduleName, *parents}:
             raise
-        raise LookupError(f"No factory found for {modelName}: expected database/factories/{modelName}Factory.py. "
+        raise LookupError(f"No factory found for {modelName}: expected {folder}/{modelName}Factory.py. "
                           f"Create one with: venom make:factory {modelName}Factory") from None
     factoryClass = getattr(module, f"{modelName}Factory", None)
     if factoryClass is None:
@@ -366,7 +428,7 @@ def resolveFactory(modelName: str) -> Factory:
                 factoryClass = value
                 break
     if factoryClass is None:
-        raise LookupError(f"database/factories/{modelName}Factory.py does not define class {modelName}Factory(Factory).")
+        raise LookupError(f"{folder}/{modelName}Factory.py does not define class {modelName}Factory(Factory).")
     return factoryClass.new()
 
 
