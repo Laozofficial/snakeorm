@@ -11,6 +11,18 @@ read and patched:
 
 ## [Unreleased]
 
+## [0.0.8] - 2026-12-12
+
+### Added
+
+- Read and write connections. A connection with `read` and `write` in its configuration sends `select` statements to the read side and every other statement to the write side. Each side holds only what differs (usually `host`, which may be a list to pick from at random). Reads inside a transaction, queries with `lockForUpdate()` or `sharedLock()`, `useWritePdo()` on the query builder and `Model.onWriteConnection()` use the write side. With `sticky`, a request that has written reads from the write side until it ends.
+- `Connection.selectFromWriteConnection()`, `recordsHaveBeenModified()`, `hasModifiedRecords()` and `forgetRecordModificationState()`. `select`, `selectOne`, `scalar` and `cursor` accept `useReadPdo=False`.
+- SQL Server: the `sqlsrv` driver (also `sqlserver` and `mssql`), through pymssql. The query builder writes `top` and `offset ... fetch next`, lock hints, `MERGE` for `upsert()`, `output inserted.id` for new ids, and SQL Server's JSON functions. The schema builder creates and alters tables and reads tables, columns, indexes and foreign keys back. Install the driver with `pip install "venom-orm[sqlsrv]"`.
+
+### Changed
+
+- Transaction statements come from the grammar (`beginStatement`, `savepointStatement()` and so on), so a database can word them its own way.
+
 ## [0.0.7] - 2026-12-11
 
 ### Added
