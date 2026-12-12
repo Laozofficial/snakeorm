@@ -131,6 +131,12 @@ def toDatetime(value: Any) -> Any:
         return datetime.datetime.fromtimestamp(value)
     if isinstance(value, str):
         text = value.strip()
+        if len(text) == 19 and text[10] == " " and DATE_FORMAT == "%Y-%m-%d %H:%M:%S":
+            # The stored layout, by far the common case: read without the slower layout search
+            try:
+                return datetime.datetime.fromisoformat(text)
+            except ValueError:
+                pass
         for layout in (DATE_FORMAT, "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%d"):
             try:
                 return datetime.datetime.strptime(text[:26] if "." in text else text[:19] if len(text) > 19 and "T" not in text[19:] else text, layout)

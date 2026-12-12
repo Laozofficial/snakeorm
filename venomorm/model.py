@@ -28,6 +28,7 @@ import sys
 import textwrap
 from typing import Any, Callable, ClassVar, Iterable, TypeVar
 
+from venomorm import casts
 from venomorm.casts import _jsonDefault, cachesObject, castFromDatabase, castToDatabase, now, resolveCaster
 from venomorm.collection import Collection
 from venomorm.connection import DB, Connection
@@ -631,7 +632,9 @@ class Model(metaclass=ModelMeta):
 
     def _instanceCasts(this) -> dict[str, Any]:
         extra = this.__dict__.get("_extraCasts")
-        return {**type(this).getCasts(), **extra} if extra else type(this).getCasts()
+        if not extra:
+            return type(this).getCasts()
+        return {**type(this).getCasts(), **extra}
 
     def mergeCasts(this, casts: dict[str, Any]) -> "Model":
         """Casts for this instance only, on top of the model's: what withCasts() uses."""
@@ -681,11 +684,28 @@ class Model(metaclass=ModelMeta):
                 cache[key] = result
             return result
         if castType:
+            if value is not None and isinstance(castType, str) and castType.partition(":")[0].lower() in _DATE_CASTS:
+                return this._castDate(key, value, castType)
             return castFromDatabase(value, castType)
         # SQLite hands timestamps back as text, MySQL and PostgreSQL as datetimes: both go through the cast
         if key in (this.CREATED_AT, this.UPDATED_AT, this.DELETED_AT) and isinstance(value, (str, datetime.datetime)):
-            return castFromDatabase(value, "datetime")
+            return this._castDate(key, value, "datetime")
         return value
+
+    def _castDate(this, key: str, value: Any, castType: str) -> Any:
+        """A date cast, read once per stored value. Dates cannot change in place, so a template that
+        prints user.created_at twenty times parses it once. A new stored value is parsed afresh."""
+        cache = this.__dict__.get("_dateCache")
+        if cache is None:
+            cache = {}
+            object.__setattr__(this, "_dateCache", cache)
+        remembered = cache.get(key)
+        dateClass = casts._dateFactory
+        if remembered is not None and remembered[0] is value and remembered[2] is dateClass and remembered[3] == castType:
+            return remembered[1]
+        result = castFromDatabase(value, castType)
+        cache[key] = (value, result, dateClass, castType)
+        return result
 
     def _castForDatabaseValue(this, key: str, value: Any) -> Any:
         castType = this._instanceCasts().get(key)
@@ -835,8 +855,17 @@ class Model(metaclass=ModelMeta):
     @classmethod
     def declaresMassAssignment(cls) -> bool:
         """True when the model, or a parent of it, sets fillable or guarded itself."""
-        return any("fillable" in vars(klass) or "guarded" in vars(klass)
-                   for klass in cls.__mro__ if klass is not Model and issubclass(klass, Model))
+        # Asked on every attribute read, so the answer is kept for as long as the class's own
+        # fillable and guarded are the same objects.
+        own = vars(cls)
+        signature = (own.get("fillable", _UNSET), own.get("guarded", _UNSET))
+        remembered = _declaresCache.get(cls)
+        if remembered is not None and remembered[0][0] is signature[0] and remembered[0][1] is signature[1]:
+            return remembered[1]
+        declares = any("fillable" in vars(klass) or "guarded" in vars(klass)
+                       for klass in cls.__mro__ if klass is not Model and issubclass(klass, Model))
+        _declaresCache[cls] = (signature, declares)
+        return declares
 
     @classmethod
     def usesTableColumns(cls) -> bool:
@@ -1390,7 +1419,12 @@ class Model(metaclass=ModelMeta):
         for listener in type(this)._listeners.get(event, []):
             if listener(this) is False:
                 return False
-        hook = getattr(this, "on" + event[:1].upper() + event[1:], None)
+        # The hook is looked for on the classes first. Asking the instance for a name it does not
+        # have would go through the attribute and column lookup, once for every row read.
+        hookName = "on" + event[:1].upper() + event[1:]
+        hook = None
+        if any(hookName in vars(klass) for klass in type(this).__mro__):
+            hook = getattr(this, hookName, None)
         if callable(hook) and hook() is False:
             return False
         return True
@@ -1443,12 +1477,16 @@ ModelNotFound.__module__ = "venomorm"
 
 _columnCache: dict[tuple[int, str], dict[str, str]] = {}
 _castCache: dict[tuple[type, int], dict[str, str]] = {}
+_declaresCache: dict[type, tuple[tuple[Any, Any], bool]] = {}
+_UNSET = object()
+_DATE_CASTS = ("datetime", "immutable_datetime", "date", "immutable_date", "timestamp")
 
 
 def flushColumnCache() -> None:
     """Forget the columns read so far; the schema builder calls this after every change."""
     _columnCache.clear()
     _castCache.clear()
+    _declaresCache.clear()
 
 
 def _castForColumnType(columnType: str) -> str | None:

@@ -11,6 +11,14 @@ read and patched:
 
 ## [Unreleased]
 
+## [0.0.9]
+
+### Changed
+
+- Reading an attribute of a model is faster. The model's casts are no longer worked out again on every read, and a date is parsed once per stored value instead of on every read: a template that prints `created_at` for twenty rows parses twenty dates, not forty or more.
+- Reading rows is faster. The `onRetrieved` hook is looked for on the model's classes, so a model without one no longer goes through the attribute and column lookup once for every row.
+- Dates stored as `Y-m-d H:i:s` are read without the slower search through other layouts.
+
 ## [0.0.8] - 2026-12-12
 
 ### Added
