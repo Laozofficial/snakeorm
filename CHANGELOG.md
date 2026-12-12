@@ -11,7 +11,7 @@ read and patched:
 
 ## [Unreleased]
 
-## [0.0.9]
+## [0.0.9] - 2026-12-12
 
 ### Changed
 
