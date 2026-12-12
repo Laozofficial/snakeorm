@@ -28,6 +28,10 @@ class Grammar:
     quoteCharacter = '"'
     supportsReturning = False
     placeholder = "?"
+    # What a transaction is called in this database's SQL
+    beginStatement = "BEGIN"
+    commitStatement = "COMMIT"
+    rollbackStatement = "ROLLBACK"
     # (attribute on the Builder, method on the grammar), in the order SQL wants them
     selectComponents = [
         ("aggregate", "compileAggregate"), ("columns", "compileColumns"), ("fromTable", "compileFrom"),
@@ -38,6 +42,15 @@ class Grammar:
 
     def __init__(this, tablePrefix: str = "") -> None:
         this.tablePrefix = tablePrefix
+
+    def savepointStatement(this, name: str) -> str:
+        return f"SAVEPOINT {name}"
+
+    def releaseSavepointStatement(this, name: str) -> str | None:
+        return f"RELEASE SAVEPOINT {name}"
+
+    def rollbackToSavepointStatement(this, name: str) -> str:
+        return f"ROLLBACK TO SAVEPOINT {name}"
 
     # Quoting --------------------------------------------------------------
 
@@ -420,6 +433,14 @@ class Grammar:
     def compileExplain(this, sql: str) -> str:
         return "explain " + sql
 
+    def markedForInlining(this, sql: str) -> str:
+        """The SQL with every placeholder written as `this.placeholder`, ready for toRawSql."""
+        return this.placeholders(sql)
+
+    def existsColumn(this, sql: str) -> str:
+        """A selected column that says whether a subquery finds any row (withExists)."""
+        return f"exists({sql})"
+
     # Writes ---------------------------------------------------------------
 
     def compileInsert(this, query: "Builder", values: list[dict[str, Any]]) -> str:
@@ -546,7 +567,7 @@ class Grammar:
     def substituteBindingsIntoRawSql(this, sql: str, bindings: list[Any]) -> str:
         """Put each binding where its placeholder is, skipping anything inside quotes, so a `?`
         in a string literal is left alone. Strings are quoted and escaped for this database."""
-        sql = this.placeholders(sql)
+        sql = this.markedForInlining(sql)
         marker = this.placeholder
         values = [this.escapeLiteral(value) for value in this.prepareBindings(list(bindings))]
         output: list[str] = []

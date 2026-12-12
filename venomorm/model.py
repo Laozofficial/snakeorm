@@ -414,6 +414,11 @@ class Model(metaclass=ModelMeta):
         return builder
 
     @classmethod
+    def onWriteConnection(cls) -> EloquentBuilder:
+        """A query that reads from the `write` side, for when the newest data matters."""
+        return cls.query().useWritePdo()
+
+    @classmethod
     def all(cls, *columns: Any) -> Collection:
         return cls.query().get(*columns)
 

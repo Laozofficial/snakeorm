@@ -432,6 +432,7 @@ def test_between_columns_and_raw_integers_run(people):
 
 
 @pytest.mark.skipif(DRIVER == "mysql", reason="MySQL full text search needs a FULLTEXT index")
+@pytest.mark.skipif(DRIVER == "sqlsrv", reason="a SQL Server full text index needs a catalog, made by hand")
 def test_full_text_runs(people):
     assert names(DB.table("people").whereFullText(["name", "city"], "york")) == ["Grace"]
 
@@ -511,8 +512,9 @@ def test_sole_value_implode_and_each_increments(people):
 
 
 def test_explain_having_grouping_and_random_order_run(people):
-    plan = DB.table("people").where("age", ">", 40).explain()
-    assert len(plan) >= 1 and isinstance(plan[0], dict)
+    if DRIVER != "sqlsrv":      # SQL Server has no EXPLAIN statement
+        plan = DB.table("people").where("age", ">", 40).explain()
+        assert len(plan) >= 1 and isinstance(plan[0], dict)
     grouped = (DB.table("people").selectRaw("city, count(*) as total").groupBy("city").havingBetween(DB.raw("count(*)"), [1, 1])
                .havingNotNull("city").orderBy("city").get())
     assert [row["city"] for row in grouped] == ["London", "New York", "Portland"]

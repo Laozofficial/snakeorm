@@ -158,7 +158,7 @@ class EloquentBuilder:
                 constraint(subquery)
             # An orderBy in the relationship means nothing to an aggregate, and PostgreSQL refuses it.
             subquery.orders, subquery.bindings["order"] = [], []
-            sql = f"exists({subquery.toSql()})" if function == "exists" else f"({subquery.toSql()})"
+            sql = this.query.grammar.existsColumn(subquery.toSql()) if function == "exists" else f"({subquery.toSql()})"
             this.query.columns.append(Expression(f"{sql} as {this.query.grammar.wrapValue(alias)}"))
             this.query.bindings["select"] += subquery.getBindings()
             if function == "exists":

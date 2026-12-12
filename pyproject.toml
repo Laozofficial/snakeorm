@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "venom-orm"
-version = "0.0.7"
+version = "0.0.8"
 description = "Eloquent for Python: the VenomORM active record, query builder, schema builder and migrations behind Venom."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -31,7 +31,8 @@ mysql = ["pymysql>=1.1"]
 mariadb = ["pymysql>=1.1"]
 pgsql = ["psycopg[binary]>=3.1"]
 postgres = ["psycopg[binary]>=3.1"]
-all = ["pymysql>=1.1", "psycopg[binary]>=3.1"]
+sqlsrv = ["pymssql>=2.3"]
+all = ["pymysql>=1.1", "psycopg[binary]>=3.1", "pymssql>=2.3"]
 # Faker for richer fake() data; without it a small built-in generator answers the same names
 faker = ["faker>=24"]
 # The Venom bridge (venomorm.venom): installed with venom, it is discovered on its own

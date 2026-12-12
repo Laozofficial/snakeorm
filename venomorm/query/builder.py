@@ -92,6 +92,7 @@ class Builder:
         this.unionOffset: int | None = None
         this.unionOrders: list[dict[str, Any]] = []
         this.lock: Any = None
+        this.useWriteConnection = False
         this.rowProcessor: Callable[[list[dict]], Any] | None = None
         this.beforeQueryCallbacks: list[Callable[["Builder"], Any]] = []
 
@@ -820,6 +821,16 @@ class Builder:
     def _withoutOrdersFor(this, column: str) -> list[dict[str, Any]]:
         return [order for order in this.orders if order.get("column") != column]
 
+    def useWritePdo(this) -> "Builder":
+        """Read from the `write` side of a connection that has separate read and write hosts,
+        for a query that must see the newest data."""
+        this.useWriteConnection = True
+        return this
+
+    def _readsFromReadSide(this) -> bool:
+        """A locking query must run where the writes happen."""
+        return not this.useWriteConnection and this.lock is None
+
     def lockForUpdate(this) -> "Builder":
         this.lock = True
         return this
@@ -877,14 +888,14 @@ class Builder:
     def explain(this) -> Collection:
         """The database's plan for this query, one dict per row (EXPLAIN QUERY PLAN on SQLite)."""
         sql = this.toSql()
-        return Collection(this.connection.select(this.grammar.compileExplain(sql), this.getBindings()))
+        return Collection(this.connection.select(this.grammar.compileExplain(sql), this.getBindings(), this._readsFromReadSide()))
 
     # Reading -------------------------------------------------------------
 
     def get(this, *columns: Any) -> Collection:
         if columns:
             this.select(*columns)
-        rows = this.connection.select(this.toSql(), this.getBindings())
+        rows = this.connection.select(this.toSql(), this.getBindings(), this._readsFromReadSide())
         return this._process(rows)
 
     def _process(this, rows: list[dict[str, Any]]) -> Collection:
@@ -934,7 +945,7 @@ class Builder:
             selectedKey, keyName = _selectableColumn(key)
             selected.append(selectedKey)
         query = this.newQuery()._copyFor(this).select(*selected)
-        rows = this.connection.select(query.toSql(), query.getBindings())
+        rows = this.connection.select(query.toSql(), query.getBindings(), this._readsFromReadSide())
         if keyName is None:
             return Collection([row[columnName] for row in rows])
         return Collection({row[keyName]: row[columnName] for row in rows})
@@ -944,7 +955,7 @@ class Builder:
 
     def exists(this) -> bool:
         this.applyBeforeQueryCallbacks()
-        row = this.connection.selectOne(this.grammar.compileExists(this), this.getBindings())
+        row = this.connection.selectOne(this.grammar.compileExists(this), this.getBindings(), this._readsFromReadSide())
         if not row:
             return False
         return bool(next(iter(row.values())))
@@ -976,7 +987,7 @@ class Builder:
         clone.bindings["select"] = []
         clone.bindings["order"] = []
         clone.aggregate = {"function": function, "columns": columns}
-        row = clone.connection.selectOne(clone.toSql(), clone.getBindings())
+        row = clone.connection.selectOne(clone.toSql(), clone.getBindings(), this._readsFromReadSide())
         return None if not row else row.get("aggregate")
 
     # Chunking and streaming ---------------------------------------------------
@@ -1106,9 +1117,10 @@ class Builder:
         bindings = this.getBindings()
         connection = this.connection
         processor = this.rowProcessor
+        readSide = this._readsFromReadSide()
 
         def rows():
-            for row in connection.cursor(sql, bindings):
+            for row in connection.cursor(sql, bindings, useReadPdo=readSide):
                 yield processor([row])[0] if processor is not None else row
         return LazyCollection(rows)
 
